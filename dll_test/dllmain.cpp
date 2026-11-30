@@ -14,6 +14,8 @@
 #include "native_optimization.h"
 #include "launcher_gate.h"
 
+void AutoOpenRecvDispatch(uint32_t opcode);
+
 namespace
 {
 HMODULE g_selfModule = nullptr;
@@ -3008,7 +3010,8 @@ constexpr uint32_t kScheduleResult = 0x2C4E;
 constexpr uint32_t kRequestConsume = 0x0204;
 constexpr uint32_t kConsumeCost = 0x0206;
 constexpr uint32_t kConsumeTypeCheers = 48;
-constexpr size_t kMatchCount = 15;
+constexpr size_t kScheduleNodeCount = 31;
+constexpr size_t kMaxMatchCount = (kScheduleNodeCount - 1) / 2;
 constexpr DWORD kRetryIntervalMs = 300000;
 constexpr DWORD kStageTimeoutMs = 15000;
 
@@ -3056,8 +3059,8 @@ volatile LONG g_successLogPending = 0;
 volatile LONG g_retrySoon = 0;
 volatile DWORD g_stageDeadline = 0;
 volatile DWORD g_nextScheduleTick = 0;
-uint32_t g_matchIds[kMatchCount]{};
-uint32_t g_lastMatchIds[kMatchCount]{};
+uint32_t g_matchIds[kMaxMatchCount]{};
+uint32_t g_lastMatchIds[kMaxMatchCount]{};
 
 struct Reader
 {
@@ -3217,13 +3220,13 @@ void StopUntilTomorrow()
 void AdvanceMatch(bool markDone)
 {
     LONG index = g_currentMatch;
-    if (index >= 0 && index < static_cast<LONG>(kMatchCount) && markDone) {
+    if (index >= 0 && index < static_cast<LONG>(kMaxMatchCount) && markDone) {
         InterlockedOr(&g_doneMask, 1L << index);
     }
     InterlockedExchange(&g_verifyPending, 0);
 
     ++index;
-    while (index < static_cast<LONG>(kMatchCount)) {
+    while (index < static_cast<LONG>(kMaxMatchCount)) {
         if ((g_doneMask & (1L << index)) == 0 && g_matchIds[index] != 0) {
             InterlockedExchange(&g_currentMatch, index);
             InterlockedExchange(&g_currentBattleId, static_cast<LONG>(g_matchIds[index]));
@@ -3244,7 +3247,7 @@ void AdvanceMatch(bool markDone)
 void StartCurrentScan()
 {
     LONG index = 0;
-    while (index < static_cast<LONG>(kMatchCount)) {
+    while (index < static_cast<LONG>(kMaxMatchCount)) {
         if ((g_doneMask & (1L << index)) == 0 && g_matchIds[index] != 0) {
             InterlockedExchange(&g_currentMatch, index);
             InterlockedExchange(&g_currentBattleId, static_cast<LONG>(g_matchIds[index]));
@@ -3257,15 +3260,15 @@ void StartCurrentScan()
     StopUntilTomorrow();
 }
 
-bool ParseSchedule(const BYTE* payload, uint32_t payloadLength, uint32_t output[kMatchCount])
+bool ParseSchedule(const BYTE* payload, uint32_t payloadLength, uint32_t output[kMaxMatchCount])
 {
     if (!payload || payloadLength < 2) return false;
     Reader reader{ payload, payload + payloadLength };
     uint16_t count = 0;
-    if (!reader.ReadU16(count) || count != 31) return false;
+    if (!reader.ReadU16(count) || count != kScheduleNodeCount) return false;
 
-    std::memset(output, 0, sizeof(uint32_t) * kMatchCount);
-    ScheduleEntry entries[31]{};
+    std::memset(output, 0, sizeof(uint32_t) * kMaxMatchCount);
+    ScheduleEntry entries[kScheduleNodeCount]{};
     for (uint16_t index = 0; index < count; ++index) {
         uint32_t id = 0;
         uint32_t ignored = 0;
@@ -3285,10 +3288,10 @@ bool ParseSchedule(const BYTE* payload, uint32_t payloadLength, uint32_t output[
     }
 
     size_t outputIndex = 0;
-    for (size_t parentIndex = 0; parentIndex + 1 < 15; ++parentIndex) {
+    for (size_t parentIndex = 0; parentIndex < kMaxMatchCount; ++parentIndex) {
         const size_t leftIndex = parentIndex * 2 + 1;
         const size_t rightIndex = (parentIndex + 1) * 2;
-        if (rightIndex >= 31 || outputIndex >= kMatchCount) break;
+        if (rightIndex >= kScheduleNodeCount || outputIndex >= kMaxMatchCount) break;
         if (entries[parentIndex].id != 0 &&
             entries[leftIndex].hasParticipant &&
             entries[rightIndex].hasParticipant &&
@@ -3396,7 +3399,7 @@ void PublishContestObservation(
     LONG action)
 {
     const LONG index = InterlockedCompareExchange(&g_currentMatch, 0, 0);
-    if (index < 0 || index >= static_cast<LONG>(kMatchCount)) return;
+    if (index < 0 || index >= static_cast<LONG>(kMaxMatchCount)) return;
     const LONG bit = 1L << index;
     if ((InterlockedOr(&g_observationMask, bit) & bit) != 0) return;
 
@@ -3455,7 +3458,7 @@ void HandleRecvPacket(uint32_t opcode, const BYTE* payload, uint32_t payloadLeng
     const LONG state = g_state;
 
     if (packet == kScheduleResult && state == kWaitingSchedule) {
-        uint32_t matches[kMatchCount]{};
+        uint32_t matches[kMaxMatchCount]{};
         if (!ParseSchedule(payload, payloadLength, matches)) return;
         if (std::memcmp(matches, g_lastMatchIds, sizeof(matches)) != 0) {
             std::memcpy(g_lastMatchIds, matches, sizeof(matches));
@@ -4370,6 +4373,8 @@ constexpr DWORD kSoloPanelQueryDelayMs = 3000;
 constexpr DWORD kSoloPanelQueryIntervalMs = 3000;
 constexpr DWORD kSoloResumeWindowMs = 120000;
 constexpr DWORD kConsolidateDelayMs = 15000;
+constexpr LONG kUnlimitQueryMaxAttempts = 2;
+constexpr LONG kStateProbePassedTeam = 8;
 
 struct SharedCreateGate
 {
@@ -4398,13 +4403,10 @@ volatile LONG g_timeWaitPassed = 0;
 volatile LONG g_timeOpenLogged = 0;
 volatile LONG g_activityState = 0;
 volatile LONG g_leftTime = 0;
-volatile LONG g_helpTrackId = 0;
-volatile LONG g_helpTrackCount = 0;
 volatile LONG g_nextTick = 0;
 volatile LONG g_waitTick = 0;
 volatile LONG g_teamCount = 0;
 volatile LONG g_peopleCount = 0;
-volatile LONG g_payloadTeamCount = 0;
 volatile LONG g_teamOrderSent = 0;
 volatile LONG g_teamOrderRetries = 0;
 volatile LONG g_createTeamMissCount = 0;
@@ -4412,8 +4414,11 @@ volatile LONG g_createFinalCheck = 0;
 volatile LONG g_createGateOwned = 0;
 volatile LONG g_consolidateOwnTeamId = 0;
 volatile LONG g_consolidateRefreshCount = 0;
+volatile LONG g_consolidateNoCreate = 0;
 volatile LONG g_restoredTeamId = 0;
 volatile LONG g_unlimitPassedOnce = 0;
+volatile LONG g_unlimitQueryCount = 0;
+volatile LONG g_cycleDone = 0;
 volatile LONG g_battleMode = 0;
 volatile LONG g_soloBattleDungeonId = 0;
 volatile LONG g_soloFastRetrySent = 0;
@@ -19218,14 +19223,15 @@ void ResetState()
     InterlockedExchange(&g_timeOpenLogged, 0);
     InterlockedExchange(&g_activityState, 0);
     InterlockedExchange(&g_leftTime, 0);
-    InterlockedExchange(&g_helpTrackId, 0);
-    InterlockedExchange(&g_helpTrackCount, 0);
+    InterlockedExchange(&g_unlimitQueryCount, 0);
+    InterlockedExchange(&g_cycleDone, 0);
     InterlockedExchange(&g_teamOrderSent, 0);
     InterlockedExchange(&g_teamOrderRetries, 0);
     InterlockedExchange(&g_createTeamMissCount, 0);
     InterlockedExchange(&g_createFinalCheck, 0);
     InterlockedExchange(&g_consolidateOwnTeamId, 0);
     InterlockedExchange(&g_consolidateRefreshCount, 0);
+    InterlockedExchange(&g_consolidateNoCreate, 0);
     InterlockedExchange(&g_restoredTeamId, 0);
     InterlockedExchange(&g_consolidateDone, 0);
     InterlockedExchange(&g_consolidateDueTick, 0);
@@ -19235,6 +19241,13 @@ void ResetState()
 
 void Finish()
 {
+    InterlockedExchange(&g_state, 0);
+    InterlockedExchange(&g_nextTick, static_cast<LONG>(GetGameTick() + kIdleIntervalMs));
+}
+
+void CompleteCycle()
+{
+    InterlockedExchange(&g_cycleDone, 1);
     InterlockedExchange(&g_state, 0);
     InterlockedExchange(&g_nextTick, static_cast<LONG>(GetGameTick() + kIdleIntervalMs));
 }
@@ -19284,13 +19297,36 @@ void StartSolo()
     WriteDungeonLog(kLogSingleFormat, g_logIndex);
 }
 
+void StartPassedTeamProbe(LONG matchIndex)
+{
+    const DWORD now = GetGameTick();
+    InterlockedExchange(&g_logIndex, matchIndex);
+    InterlockedExchange(&g_pendingId, GetIdByIndex(matchIndex));
+    InterlockedExchange(&g_currentId, g_pendingId);
+    InterlockedExchange(&g_battleMode, 3);
+    InterlockedExchange(&g_consolidateNoCreate, 1);
+    InterlockedExchange(&g_consolidateDone, 0);
+    InterlockedExchange(&g_consolidateRefreshCount, 0);
+    if (g_consolidateDueTick == 0) {
+        InterlockedExchange(&g_consolidateDueTick, static_cast<LONG>(now + kConsolidateDelayMs));
+    }
+    Send4294();
+    InterlockedExchange(&g_state, kStateProbePassedTeam);
+    InterlockedExchange(&g_waitTick, static_cast<LONG>(now));
+}
+
 void StartUnlimitQuery()
 {
-    if (g_unlimitPassedOnce == 1) {
-        Finish();
+    if (g_cycleDone != 0) {
+        return;
+    }
+    if (g_unlimitPassedOnce == 1 ||
+        g_unlimitQueryCount >= kUnlimitQueryMaxAttempts) {
+        CompleteCycle();
         return;
     }
 
+    InterlockedIncrement(&g_unlimitQueryCount);
     Send42A6();
     InterlockedExchange(&g_state, 6);
     InterlockedExchange(&g_waitTick, static_cast<LONG>(GetGameTick()));
@@ -19536,8 +19572,7 @@ void Handle42A1(const BYTE* payload, uint32_t payloadLength)
             return;
         }
         if (status == 0x07) {
-            InterlockedExchange(&g_battleMode, 3);
-            Finish();
+            StartPassedTeamProbe(matchIndex);
             return;
         }
         if (status == 0x04 && ownTeamIndex < 0) {
@@ -19581,31 +19616,8 @@ void Handle42A1(const BYTE* payload, uint32_t payloadLength)
         InterlockedExchange(&g_pendingId, GetIdByIndex(matchIndex));
 
         if (status == 0x06) {
-            if (static_cast<uint16_t>(g_pendingId) == static_cast<uint16_t>(g_verifyId)) {
-                if (g_waitBattleResult == 1 || g_verifyMode == 1) {
-                    ++matchIndex;
-                    continue;
-                }
-                UpdateMaxSolo();
-                ++matchIndex;
-                continue;
-            }
-            if (g_waitBattleResult == 1 || g_soloVerifyBlocked == 1) {
-                ++matchIndex;
-                continue;
-            }
-            const LONG mask = 1 << g_logIndex;
-            if ((g_verifyFailedMask & mask) != 0) {
-                ++matchIndex;
-                continue;
-            }
-            if (g_logIndex <= g_maxSoloIndex) {
-                ++matchIndex;
-                continue;
-            }
-            InterlockedExchange(&g_verifyMode, 1);
-            StartSolo();
-            return;
+            ++matchIndex;
+            continue;
         }
 
         if (status == 0x03) {
@@ -19615,6 +19627,7 @@ void Handle42A1(const BYTE* payload, uint32_t payloadLength)
             }
             if (g_soloVerifyBlocked == 1) {
                 InterlockedExchange(&g_currentId, g_pendingId);
+                InterlockedExchange(&g_consolidateNoCreate, 0);
                 Send4294();
                 InterlockedExchange(&g_state, 3);
                 InterlockedExchange(&g_createTeamMissCount, 0);
@@ -19633,6 +19646,7 @@ void Handle42A1(const BYTE* payload, uint32_t payloadLength)
                     ++matchIndex;
                     continue;
                 }
+                InterlockedExchange(&g_consolidateNoCreate, 0);
                 Send4294();
                 InterlockedExchange(&g_state, 3);
                 InterlockedExchange(&g_createTeamMissCount, 0);
@@ -19647,6 +19661,7 @@ void Handle42A1(const BYTE* payload, uint32_t payloadLength)
         }
 
         if (status == 0x04) {
+            InterlockedExchange(&g_consolidateNoCreate, 0);
             Send4294();
             InterlockedExchange(&g_state, 2);
             InterlockedExchange(&g_teamOrderSent, 0);
@@ -19677,25 +19692,13 @@ void Handle42A1(const BYTE* payload, uint32_t payloadLength)
                 ++matchIndex;
                 continue;
             }
-            if (g_maxSoloIndex < 0) {
-                Finish();
-                return;
-            }
-            Send4294();
-            InterlockedExchange(&g_state, 4);
-            InterlockedExchange(&g_waitTick, static_cast<LONG>(GetGameTick()));
+            CompleteCycle();
             return;
         }
 
         if (status == 0x02) {
             if (g_unlimitPassedOnce == 1) {
-                if (g_maxSoloIndex < 0) {
-                    Finish();
-                    return;
-                }
-                Send4294();
-                InterlockedExchange(&g_state, 4);
-                InterlockedExchange(&g_waitTick, static_cast<LONG>(GetGameTick()));
+                CompleteCycle();
                 return;
             }
             StartUnlimitQuery();
@@ -19708,7 +19711,7 @@ void Handle42A1(const BYTE* payload, uint32_t payloadLength)
         }
 
         if (status == 0x07) {
-            Finish();
+            StartPassedTeamProbe(matchIndex);
             return;
         }
 
@@ -19720,7 +19723,8 @@ void Handle42A1(const BYTE* payload, uint32_t payloadLength)
 
 void Handle42A2(const BYTE* payload, uint32_t payloadLength)
 {
-    if (g_state != 2 || payloadLength < 0x1A) {
+    const LONG currentState = g_state;
+    if ((currentState != 2 && currentState != kStateProbePassedTeam) || payloadLength < 0x1A) {
         return;
     }
 
@@ -19750,6 +19754,13 @@ void Handle42A2(const BYTE* payload, uint32_t payloadLength)
         Send4294();
         InterlockedExchange(&g_state, 7);
         InterlockedExchange(&g_waitTick, static_cast<LONG>(GetGameTick()));
+        return;
+    }
+
+    if (currentState == kStateProbePassedTeam) {
+        if (memberCount != 1) {
+            Finish();
+        }
         return;
     }
 
@@ -19816,7 +19827,6 @@ bool ParseTeams(const BYTE* payload, uint32_t payloadLength)
     std::memset(g_teamDungeonIds, 0, sizeof(g_teamDungeonIds));
     std::memset(g_teamPeople, 0, sizeof(g_teamPeople));
     if (payloadLength < 2) {
-        InterlockedExchange(&g_payloadTeamCount, 0);
         return false;
     }
 
@@ -19824,7 +19834,6 @@ bool ParseTeams(const BYTE* payload, uint32_t payloadLength)
     const BYTE* end = payload + payloadLength;
     const uint16_t payloadTeamCount = ReadBe16(cursor);
     cursor += 2;
-    InterlockedExchange(&g_payloadTeamCount, payloadTeamCount);
     if (payloadTeamCount > 100) {
         return false;
     }
@@ -19898,7 +19907,7 @@ bool WaitBeforeCreateTeam()
 
 void Handle42A4(const BYTE* payload, uint32_t payloadLength)
 {
-    if (g_state != 3 && g_state != 4 && g_state != 7) {
+    if (g_state != 3 && g_state != 7 && g_state != kStateProbePassedTeam) {
         return;
     }
 
@@ -19928,6 +19937,7 @@ void Handle42A4(const BYTE* payload, uint32_t payloadLength)
         if (targetIndex >= 0) {
             InterlockedExchange(&g_consolidateOwnTeamId, 0);
             InterlockedExchange(&g_consolidateRefreshCount, 0);
+            InterlockedExchange(&g_consolidateNoCreate, 0);
             InterlockedExchange(&g_battleMode, 3);
             InterlockedExchange(&g_teamId, g_teamIds[targetIndex]);
             Send4296();
@@ -19948,10 +19958,19 @@ void Handle42A4(const BYTE* payload, uint32_t payloadLength)
             // 沒有更前面的候選房時回到原房，避免因舊列表而重複建房
             InterlockedExchange(&g_consolidateOwnTeamId, 0);
             InterlockedExchange(&g_consolidateRefreshCount, 0);
+            InterlockedExchange(&g_consolidateNoCreate, 0);
             InterlockedExchange(&g_battleMode, 3);
             InterlockedExchange(&g_teamId, consolidateOwnTeamId);
             Send4296ById(consolidateOwnTeamId);
             Send4293();
+            Finish();
+            return;
+        }
+
+        if (g_consolidateNoCreate == 1) {
+            InterlockedExchange(&g_consolidateOwnTeamId, 0);
+            InterlockedExchange(&g_consolidateRefreshCount, 0);
+            InterlockedExchange(&g_consolidateNoCreate, 0);
             Finish();
             return;
         }
@@ -19962,6 +19981,25 @@ void Handle42A4(const BYTE* payload, uint32_t payloadLength)
         InterlockedExchange(&g_consolidateDueTick, static_cast<LONG>(GetGameTick() + kConsolidateDelayMs));
         Send4297();
         WriteDungeonLog(kLogCreateFormat, g_logIndex);
+        Finish();
+        return;
+    }
+    if (g_state == kStateProbePassedTeam) {
+        const LONG count = g_teamCount < static_cast<LONG>(kMaxTeams) ? g_teamCount : static_cast<LONG>(kMaxTeams);
+        for (LONG i = 0; i < count; ++i) {
+            if (g_teamDungeonIds[i] != static_cast<uint16_t>(g_currentId) || g_teamPeople[i] != 1) {
+                continue;
+            }
+            InterlockedExchange(&g_consolidateNoCreate, 0);
+            InterlockedExchange(&g_battleMode, 3);
+            InterlockedExchange(&g_teamId, g_teamIds[i]);
+            Send4296();
+            Send4293();
+            WriteJoinLog();
+            Finish();
+            return;
+        }
+        InterlockedExchange(&g_consolidateNoCreate, 0);
         Finish();
         return;
     }
@@ -19997,61 +20035,6 @@ void Handle42A4(const BYTE* payload, uint32_t payloadLength)
         Finish();
         return;
     }
-
-    if (g_maxSoloIndex < 0 || g_payloadTeamCount == 0) {
-        InterlockedExchange(&g_helpTrackId, 0);
-        InterlockedExchange(&g_helpTrackCount, 0);
-        return;
-    }
-
-    const LONG count = g_teamCount < static_cast<LONG>(kMaxTeams) ? g_teamCount : static_cast<LONG>(kMaxTeams);
-    if (g_helpTrackCount > 0) {
-        bool keepTrackedRoom = false;
-        for (LONG i = 0; i < count; ++i) {
-            if (g_teamIds[i] != static_cast<uint32_t>(g_helpTrackId)) {
-                continue;
-            }
-
-            const int index = GetIndexById(g_teamDungeonIds[i]);
-            if (index >= 0 && index <= g_maxSoloIndex && g_teamPeople[i] < 3) {
-                keepTrackedRoom = true;
-                const LONG nextCount = g_helpTrackCount + 1;
-                InterlockedExchange(&g_helpTrackCount, nextCount);
-                if (nextCount < 6) {
-                    return;
-                }
-
-                InterlockedExchange(&g_helpTrackId, 0);
-                InterlockedExchange(&g_helpTrackCount, 0);
-                InterlockedExchange(&g_battleMode, 3);
-                InterlockedExchange(&g_teamId, g_teamIds[i]);
-                Send4296();
-                Send4293();
-                WriteJoinLog();
-                Finish();
-                return;
-            }
-            break;
-        }
-
-        if (!keepTrackedRoom) {
-            InterlockedExchange(&g_helpTrackId, 0);
-            InterlockedExchange(&g_helpTrackCount, 0);
-        }
-    }
-
-    for (LONG i = 0; i < count; ++i) {
-        const int index = GetIndexById(g_teamDungeonIds[i]);
-        if (index < 0 || index > g_maxSoloIndex || g_teamPeople[i] >= 3) {
-            continue;
-        }
-        InterlockedExchange(&g_helpTrackId, g_teamIds[i]);
-        InterlockedExchange(&g_helpTrackCount, 1);
-        return;
-    }
-
-    InterlockedExchange(&g_helpTrackId, 0);
-    InterlockedExchange(&g_helpTrackCount, 0);
 }
 
 void Handle42A7(const BYTE* payload, uint32_t payloadLength)
@@ -20077,14 +20060,14 @@ void Handle42A7(const BYTE* payload, uint32_t payloadLength)
         }
         cursor += 4;
         if (ReadLe32(cursor) == 0x04000000) {
-            Send42A8();
-            WriteRawLog(kLogUnlimit);
-            InterlockedExchange(&g_unlimitPassedOnce, 1);
-            InterlockedExchange(&g_battleMode, 0);
-            InterlockedExchange(&g_state, 0);
-            InterlockedExchange(&g_armyBattleConfirmed, 0);
-            InterlockedExchange(&g_expectedWinValue, 0);
-            InterlockedExchange(&g_nextTick, static_cast<LONG>(GetGameTick() + kIdleIntervalMs));
+            if (InterlockedCompareExchange(&g_unlimitPassedOnce, 1, 0) == 0) {
+                Send42A8();
+                WriteRawLog(kLogUnlimit);
+                InterlockedExchange(&g_battleMode, 0);
+                InterlockedExchange(&g_armyBattleConfirmed, 0);
+                InterlockedExchange(&g_expectedWinValue, 0);
+            }
+            CompleteCycle();
             return;
         }
         cursor += 0x0C;
@@ -20092,6 +20075,7 @@ void Handle42A7(const BYTE* payload, uint32_t payloadLength)
             return;
         }
     }
+    CompleteCycle();
 }
 
 void Handle1460(const BYTE* payload, uint32_t payloadLength)
@@ -20205,6 +20189,9 @@ __declspec(noinline) void __stdcall Tick()
 {
     if (!IsEnabled()) {
         ResetState();
+        return;
+    }
+    if (g_cycleDone != 0) {
         return;
     }
 
@@ -20451,6 +20438,7 @@ namespace SharedRecvRouter
 __declspec(noinline) void __stdcall DispatchHook(uint32_t opcode, const BYTE* payload, uint32_t payloadLength)
 {
     InterlockedExchange(&g_clearStackArg, 0);
+    ::AutoOpenRecvDispatch(opcode);
     NativeWash::HandleRecvPacket(opcode, payload, payloadLength);
     AutoExpBook::HandleRecvPacket(opcode, payload, payloadLength);
     AutoOpenBox::HandleRecvPacket(opcode, payload, payloadLength);
@@ -20565,13 +20553,19 @@ void AppendFeatureStatus(wchar_t* message, size_t capacity, size_t& used, const 
 
 namespace AutoOpenAgent
 {
-// 登入完成（開掛鈕 1010 變 enabled）後自動點「開掛」。
-// 若登入時已斷線（LOG 最新狀態為「網絡斷線」），先點「刷新」(0x3EC) 重連，
-// 等「自動重連」出現且開掛鈕重新 enabled 後再點「開掛」。
+// 真正的進場完成點是 GC_ENTER_GAME / 0x04C4。
+// 只依開掛鈕 enabled 會在本機 0x04B9 處理完成時就點擊，早於伺服器進場。
 const wchar_t kDisconnectText[] = L"\x7DB2\x7D61\x65B7\x7DDA";  // 網絡斷線
 const wchar_t kReconnectText[] = L"\x81EA\x52D5\x91CD\x9023";  // 自動重連
 constexpr UINT kOpenButtonId = 1010;                            // 開掛
 constexpr UINT kRefreshButtonId = 0x3EC;                        // 刷新
+constexpr uint32_t kRoleListOpcode = 0x04B7;
+constexpr uint32_t kEnterGameOpcode = 0x04C4;
+constexpr DWORD kReadySettleMs = 150;
+constexpr DWORD kReconnectWaitMs = 45000;
+
+volatile LONG g_loginGeneration = 0;
+volatile LONG g_enterReadyGeneration = 0;
 
 HWND MainHwnd()
 {
@@ -20592,6 +20586,24 @@ bool OpenButtonEnabled()
 {
     HWND hwnd = Button(kOpenButtonId);
     return hwnd && IsWindowEnabled(hwnd) != FALSE;
+}
+
+void HandleRecvPacket(uint32_t opcode)
+{
+    const uint32_t packet = opcode & 0xFFFF;
+    if (packet == kRoleListOpcode) {
+        InterlockedIncrement(&g_loginGeneration);
+        return;
+    }
+    if (packet != kEnterGameOpcode) {
+        return;
+    }
+
+    LONG generation = InterlockedCompareExchange(&g_loginGeneration, 0, 0);
+    if (generation <= 0) {
+        generation = InterlockedIncrement(&g_loginGeneration);
+    }
+    InterlockedExchange(&g_enterReadyGeneration, generation);
 }
 
 const wchar_t* FindLastSubstring(const wchar_t* haystack, const wchar_t* needle)
@@ -20651,85 +20663,55 @@ void ClickButton(UINT controlId)
 
 DWORD WINAPI Thread(LPVOID)
 {
-    bool seenDisabled = false;     // 是否見過開掛鈕 disabled（代表 OnInitDialog 已跑過、非啟動預設 enabled）
-    bool initialHandled = false;   // 是否已處理過「第一次登入」
-    size_t lastReconnectCount = 0; // 上次自動開掛時 LOG 中「自動重連」的出現次數
+    LONG handledGeneration = 0;
 
     for (;;) {
-        // 等開掛鈕 enabled（= 開掛 OFF、可點）；等待期間記錄「見過 disabled」。
-        // 注意：OpenButtonEnabled() 在對話框尚未建立（GetDlgItem 回 null）時也回 false，
-        // 但那不是「disabled」。只有當按鈕真的存在且 disabled 才設 seenDisabled，
-        // 否則一啟動就會把 seenDisabled 設 true，之後誤把 template 預設 enabled 當成登入。
-        while (!OpenButtonEnabled()) {
-            if (Button(kOpenButtonId) != nullptr) {
-                seenDisabled = true;
-            }
-            Sleep(100);
-        }
-
-        // 開掛鈕在啟動初期（dialog template 預設）會短暫 enabled，之後 OnInitDialog
-        // 才把它 disabled 並顯示「等待進入遊戲」。若還沒見過 disabled，表示現在是
-        // 啟動預設的 enabled，不是登入完成 → 等它先變 disabled 再回主循環。
-        // 最多等 8 秒；若一直 enabled（極少見：DLL 太晚載入、已錯過 disabled 階段）
-        // 則視為已登入繼續，避免永久卡住。
-        if (!seenDisabled) {
-            DWORD skipStart = GetTickCount();
-            while (OpenButtonEnabled() && (GetTickCount() - skipStart) < 8000) {
+        LONG readyGeneration = 0;
+        while (readyGeneration == 0 || readyGeneration == handledGeneration) {
+            readyGeneration = InterlockedCompareExchange(&g_enterReadyGeneration, 0, 0);
+            if (readyGeneration == 0 || readyGeneration == handledGeneration) {
                 Sleep(100);
             }
-            if (!OpenButtonEnabled()) {
-                continue;
-            }
-            seenDisabled = true;
         }
 
-        // 判斷這是一次「登入/重連」（要自動開）還是「使用者停掛」（不要自動開）。
-        // 「登入」訊號 = 第一次登入，或 LOG 出現新的「自動重連」。
-        const size_t reconnectCount = CountOccurrences(GameLog::CurrentText(), kReconnectText);
-        const bool isLogin = !initialHandled || reconnectCount > lastReconnectCount;
+        // 同一登入世代要等伺服器 0x04C4 與原生按鈕同時就緒。
+        while (InterlockedCompareExchange(&g_enterReadyGeneration, 0, 0) == readyGeneration &&
+               !OpenButtonEnabled()) {
+            Sleep(100);
+        }
+        if (InterlockedCompareExchange(&g_enterReadyGeneration, 0, 0) != readyGeneration) {
+            continue;
+        }
 
-        if (!isLogin) {
-            // 停掛造成的 enabled：等使用者手動再開（變 disabled），
-            // 或出現新的「自動重連」後再回到主循環重新判斷。
-            while (OpenButtonEnabled() &&
-                   CountOccurrences(GameLog::CurrentText(), kReconnectText) <= lastReconnectCount) {
+        Sleep(kReadySettleMs);
+        if (InterlockedCompareExchange(&g_enterReadyGeneration, 0, 0) != readyGeneration ||
+            !OpenButtonEnabled()) {
+            continue;
+        }
+
+        // 登入時已斷線 → 先點刷新重連
+        if (LogLatestDisconnected()) {
+            handledGeneration = readyGeneration;
+            ClickButton(kRefreshButtonId);
+
+            // 重連必須產生新的角色清單與新的 0x04C4，舊世代不可重用。
+            DWORD reconnectStart = GetTickCount();
+            while ((GetTickCount() - reconnectStart) < kReconnectWaitMs) {
+                const LONG newerGeneration =
+                    InterlockedCompareExchange(&g_enterReadyGeneration, 0, 0);
+                if (newerGeneration != 0 &&
+                    newerGeneration != readyGeneration &&
+                    !LogLatestDisconnected()) {
+                    break;
+                }
                 Sleep(200);
             }
             continue;
         }
 
-        // 稍候讓斷線 LOG 落定
-        Sleep(400);
-
-        // 登入時已斷線 → 先點刷新重連
-        if (LogLatestDisconnected()) {
-            ClickButton(kRefreshButtonId);
-
-            // 等最新狀態變為「已重連」（自動重連 比 網絡斷線 更晚）
-            DWORD reconnectStart = GetTickCount();
-            while ((GetTickCount() - reconnectStart) < 30000 && LogLatestDisconnected()) {
-                Sleep(200);
-            }
-
-            // 重連後等開掛鈕重新 enabled
-            DWORD enabledStart = GetTickCount();
-            while ((GetTickCount() - enabledStart) < 10000 && !OpenButtonEnabled()) {
-                Sleep(100);
-            }
-
-            // 仍未重連成功或仍不可點 → 退後重試整段
-            if (LogLatestDisconnected() || !OpenButtonEnabled()) {
-                Sleep(3000);
-                continue;
-            }
-        }
-
-        // 點開掛
+        // 每個伺服器確認的登入世代只點一次。停掛不會產生新世代，因此不會自動開回。
         ClickButton(kOpenButtonId);
-
-        // 記錄本次自動開掛的基準，避免把「停掛」造成的 enabled 誤判為登入
-        lastReconnectCount = CountOccurrences(GameLog::CurrentText(), kReconnectText);
-        initialHandled = true;
+        handledGeneration = readyGeneration;
 
         // 等開掛鈕變 disabled（確認已開啟），避免立刻重複點
         DWORD offStart = GetTickCount();
@@ -20740,6 +20722,11 @@ DWORD WINAPI Thread(LPVOID)
     return 0;
 }
 
+}
+
+void AutoOpenRecvDispatch(uint32_t opcode)
+{
+    AutoOpenAgent::HandleRecvPacket(opcode);
 }
 
 namespace BeforeUnloadGuard
