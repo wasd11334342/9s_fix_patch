@@ -5677,10 +5677,12 @@ bool QueueLoginClick(IHTMLElement* loginElement)
 
     const wchar_t scriptText[] =
         L"window.setTimeout(function(){"
+        L"if(typeof dosubmit==='function'){"
+        L"try{dosubmit();return;}catch(e){}"
+        L"}"
         L"var button=document.getElementById('btn-wrap');"
         L"if(!button){return;}"
-        L"try{button.click();}"
-        L"catch(e){try{if(typeof dosubmit==='function'){dosubmit();}}catch(ignore){}}"
+        L"try{button.click();}catch(ignore){}"
         L"},0);";
     BSTR script = SysAllocString(scriptText);
     BSTR language = SysAllocString(L"JavaScript");
