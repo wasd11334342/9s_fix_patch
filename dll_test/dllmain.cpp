@@ -4715,13 +4715,13 @@ bool BuildSend37A4Code(uintptr_t base, CodeBuffer& code);
 namespace DailySign
 {
 bool BuildSendCode(uintptr_t base, CodeBuffer& code);
-void HandleRecvPacket(uint32_t opcode, const BYTE* payload);
+void HandleRecvPacket(uint32_t opcode, const BYTE* payload, uint32_t payloadLength);
 }
 
 namespace PrizePool
 {
 bool BuildSendCode(uintptr_t base, CodeBuffer& code);
-void HandleRecvPacket(uint32_t opcode, const BYTE* payload);
+void HandleRecvPacket(uint32_t opcode, const BYTE* payload, uint32_t payloadLength);
 }
 
 namespace WeeklyReward
@@ -4770,6 +4770,7 @@ void OnMainCycle();
 namespace SharedRecvRouter
 {
 volatile LONG g_clearStackArg = 0;
+volatile LONG g_dispatchActive = 0;
 bool BuildCode(uintptr_t base, CodeBuffer& code);
 }
 
@@ -10566,10 +10567,14 @@ void SendDailySignBonus(uint32_t index)
     WriteDailySignLog(kDailySignLogBonus);
 }
 
-void ParseDailySignPayload(const BYTE* payload)
+bool ParseDailySignPayload(const BYTE* payload, uint32_t payloadLength)
 {
-    if (!payload) {
-        return;
+    constexpr size_t kMinimumPayloadLength = 0x13;
+    constexpr size_t kMaximumScanOffsets = 0x900;
+    constexpr size_t kPatternLength = 12;
+
+    if (!payload || payloadLength < kMinimumPayloadLength) {
+        return false;
     }
 
     if (payload[0x12] == 1) {
@@ -10587,9 +10592,14 @@ void ParseDailySignPayload(const BYTE* payload)
         0x1A000000,
     };
 
+    size_t scanOffsets = static_cast<size_t>(payloadLength) - (kPatternLength - 1);
+    if (scanOffsets > kMaximumScanOffsets) {
+        scanOffsets = kMaximumScanOffsets;
+    }
+
     for (uint32_t day = 1; day <= 7; ++day) {
         const uint32_t dayValue = day << 24;
-        for (size_t offset = 0; offset < 0x900; ++offset) {
+        for (size_t offset = 0; offset < scanOffsets; ++offset) {
             const BYTE* cursor = payload + offset;
             if (ReadU32Unaligned(cursor) == dayValue &&
                 ReadU32Unaligned(cursor + 4) == thresholds[day - 1] &&
@@ -10601,16 +10611,18 @@ void ParseDailySignPayload(const BYTE* payload)
     }
 
     InterlockedExchange(&g_dailySignBonusBits, bonusBits);
+    return true;
 }
 
-void HandleRecvPacket(uint32_t opcode, const BYTE* payload)
+void HandleRecvPacket(uint32_t opcode, const BYTE* payload, uint32_t payloadLength)
 {
     if ((opcode & 0xFFFF) != 0x4F05) {
         return;
     }
 
-    ParseDailySignPayload(payload);
-    InterlockedExchange(&g_dailySignLastQuery, static_cast<LONG>(GetGameTick()));
+    if (ParseDailySignPayload(payload, payloadLength)) {
+        InterlockedExchange(&g_dailySignLastQuery, static_cast<LONG>(GetGameTick()));
+    }
 }
 
 __declspec(noinline) void __stdcall DailySignSendHook()
@@ -10684,9 +10696,11 @@ void SendQuery()
     SendPacket(0x25EE, kQueryPayload, sizeof(kQueryPayload));
 }
 
-void HandleRecvPacket(uint32_t opcode, const BYTE* payload)
+void HandleRecvPacket(uint32_t opcode, const BYTE* payload, uint32_t payloadLength)
 {
-    if ((opcode & 0xFFFF) != 0x3EA4 || !payload) {
+    constexpr uint32_t kMinimumPayloadLength = 0x21B;
+    if ((opcode & 0xFFFF) != 0x3EA4 || !payload ||
+        payloadLength < kMinimumPayloadLength) {
         return;
     }
 
@@ -16861,7 +16875,8 @@ void HandleRecvPacket(
         }
         InterlockedExchange(&g_state, kIdle);
         InterlockedExchange(&g_deadlineTick, 0);
-        SendPanelQuery();
+        InterlockedExchange(&g_panelValid, 0);
+        InterlockedExchange(&g_nextRefreshTick, 0);
         break;
     default:
         break;
@@ -20533,6 +20548,10 @@ namespace SharedRecvRouter
 __declspec(noinline) void __stdcall DispatchHook(uint32_t opcode, const BYTE* payload, uint32_t payloadLength)
 {
     InterlockedExchange(&g_clearStackArg, 0);
+    if (InterlockedCompareExchange(&g_dispatchActive, 1, 0) != 0) {
+        return;
+    }
+
     ::AutoOpenRecvDispatch(opcode);
     NativeWash::HandleRecvPacket(opcode, payload, payloadLength);
     AutoExpBook::HandleRecvPacket(opcode, payload, payloadLength);
@@ -20540,8 +20559,8 @@ __declspec(noinline) void __stdcall DispatchHook(uint32_t opcode, const BYTE* pa
     CountryDonate::HandleRecvPacket(opcode, payload, payloadLength);
     ShenBingPu::HandleRecvPacket(opcode, payload, payloadLength);
     WorldCityBattle::HandleRecvPacket(opcode, payload, payloadLength);
-    DailySign::HandleRecvPacket(opcode, payload);
-    PrizePool::HandleRecvPacket(opcode, payload);
+    DailySign::HandleRecvPacket(opcode, payload, payloadLength);
+    PrizePool::HandleRecvPacket(opcode, payload, payloadLength);
     WeeklyReward::HandleRecvPacket(opcode, payload, payloadLength);
     Jrnt::HandleRecvPacket(opcode, payload, payloadLength);
     Xyfp::HandleRecvPacket(opcode, payload, payloadLength);
@@ -20563,6 +20582,7 @@ __declspec(noinline) void __stdcall DispatchHook(uint32_t opcode, const BYTE* pa
     const uint32_t legionPayloadLength = payloadLength;
     AlBattle::HandleRecvPacket(opcode, payload, payloadLength);
     LegionDungeon::HandleRecvPacket(opcode, legionPayload, legionPayloadLength);
+    InterlockedExchange(&g_dispatchActive, 0);
 }
 
 bool BuildCode(uintptr_t base, CodeBuffer& code)
