@@ -327,6 +327,7 @@ const wchar_t kLogDispatch[] = {
 
 void SendTick();
 void HandleRecvPacket(uint32_t opcode, const BYTE* payload, uint32_t payloadLength);
+void OnEnabledChanged(LONG enabled);
 }
 
 uint16_t ReadBe16Unaligned(const BYTE* address);
@@ -346,6 +347,7 @@ extern volatile LONG g_huanJingSwitch;
 extern volatile LONG g_crossArenaSignupSwitch;
 extern volatile LONG g_supremeVoteSwitch;
 bool TryGetConfigPath(const wchar_t** pathOut);
+void WriteSwitch(uint32_t value);
 }
 
 namespace AlBattle
@@ -3527,7 +3529,7 @@ void HandleRecvPacket(uint32_t opcode, const BYTE* payload, uint32_t payloadLeng
             InterlockedExchange(&g_verifyPending, 1);
             InterlockedExchange(&g_state, kNeedContestInfo);
         } else if (gold == 0) {
-            BeginConsumeRequest();
+            InterlockedExchange(&g_state, kNeedConsume);
         } else {
             AdvanceMatch(true);
         }
@@ -3715,6 +3717,7 @@ constexpr uint32_t kGuardPanelOpcode = 0x418B;
 constexpr uint32_t kGuardDonateOpcode = 0x418C;
 constexpr DWORD kQueryIntervalMs = 60000;
 constexpr DWORD kResponseTimeoutMs = 15000;
+constexpr DWORD kPendingSendTimeoutMs = 45000;
 constexpr uint16_t kMaxResources = 32;
 const wchar_t kConfigSection[] = L"MAIN";
 const wchar_t kConfigKey[] = L"bCountryDonate";
@@ -3735,9 +3738,13 @@ volatile LONG g_nextQueryTick = 0;
 volatile LONG g_countryPhase = kIdle;
 volatile LONG g_countryDeadline = 0;
 volatile LONG g_countryPendingRefreshes = 0;
+volatile LONG g_countryResponsePending = 0;
+volatile LONG g_countryPendingMask = 0;
 volatile LONG g_guardPhase = kIdle;
 volatile LONG g_guardDeadline = 0;
 volatile LONG g_guardPendingRefreshes = 0;
+volatile LONG g_guardResponsePending = 0;
+volatile LONG g_guardPendingMask = 0;
 volatile LONG g_pendingLogs = 0;
 HWND g_checkboxHwnd = nullptr;
 
@@ -3799,6 +3806,8 @@ void ClearCountryState()
     InterlockedExchange(&g_countryPhase, kIdle);
     InterlockedExchange(&g_countryDeadline, 0);
     InterlockedExchange(&g_countryPendingRefreshes, 0);
+    InterlockedExchange(&g_countryResponsePending, 0);
+    InterlockedExchange(&g_countryPendingMask, 0);
 }
 
 void ClearGuardState()
@@ -3806,6 +3815,8 @@ void ClearGuardState()
     InterlockedExchange(&g_guardPhase, kIdle);
     InterlockedExchange(&g_guardDeadline, 0);
     InterlockedExchange(&g_guardPendingRefreshes, 0);
+    InterlockedExchange(&g_guardResponsePending, 0);
+    InterlockedExchange(&g_guardPendingMask, 0);
 }
 
 void DrainPendingLogs()
@@ -4125,9 +4136,15 @@ void SendCountryMask(uint32_t mask)
         ++sent;
     }
     InterlockedExchange(&g_countryPendingRefreshes, sent);
-    InterlockedExchange(
-        &g_countryPhase,
-        sent > 0 ? kWaitingRefresh : kIdle);
+    if (sent > 0) {
+        InterlockedExchange(
+            &g_countryDeadline,
+            static_cast<LONG>(GetTickCount() + kResponseTimeoutMs));
+        InterlockedExchange(&g_countryPhase, kWaitingRefresh);
+    } else {
+        InterlockedExchange(&g_countryDeadline, 0);
+        InterlockedExchange(&g_countryPhase, kIdle);
+    }
 }
 
 void SendGuardMask(uint32_t mask)
@@ -4144,9 +4161,29 @@ void SendGuardMask(uint32_t mask)
         ++sent;
     }
     InterlockedExchange(&g_guardPendingRefreshes, sent);
-    InterlockedExchange(
-        &g_guardPhase,
-        sent > 0 ? kWaitingRefresh : kIdle);
+    if (sent > 0) {
+        InterlockedExchange(
+            &g_guardDeadline,
+            static_cast<LONG>(GetTickCount() + kResponseTimeoutMs));
+        InterlockedExchange(&g_guardPhase, kWaitingRefresh);
+    } else {
+        InterlockedExchange(&g_guardDeadline, 0);
+        InterlockedExchange(&g_guardPhase, kIdle);
+    }
+}
+
+void ConsumePendingActions()
+{
+    if (InterlockedExchange(&g_countryResponsePending, 0) != 0) {
+        const uint32_t mask = static_cast<uint32_t>(
+            InterlockedExchange(&g_countryPendingMask, 0));
+        SendCountryMask(mask);
+    }
+    if (InterlockedExchange(&g_guardResponsePending, 0) != 0) {
+        const uint32_t mask = static_cast<uint32_t>(
+            InterlockedExchange(&g_guardPendingMask, 0));
+        SendGuardMask(mask);
+    }
 }
 
 void HandleRecvPacket(
@@ -4162,7 +4199,11 @@ void HandleRecvPacket(
         if (phase == kWaitingInitial) {
             uint32_t mask = 0;
             if (!ParseCountryPanel(payload, payloadLength, mask)) return;
-            SendCountryMask(mask);
+            InterlockedExchange(&g_countryPendingMask, static_cast<LONG>(mask));
+            InterlockedExchange(
+                &g_countryDeadline,
+                static_cast<LONG>(GetTickCount() + kPendingSendTimeoutMs));
+            InterlockedExchange(&g_countryResponsePending, 1);
         } else if (phase == kWaitingRefresh) {
             uint32_t ignoredMask = 0;
             if (!ParseCountryPanel(payload, payloadLength, ignoredMask)) return;
@@ -4180,7 +4221,11 @@ void HandleRecvPacket(
         if (phase == kWaitingInitial) {
             uint32_t mask = 0;
             if (!ParseGuardPanel(payload, payloadLength, mask)) return;
-            SendGuardMask(mask);
+            InterlockedExchange(&g_guardPendingMask, static_cast<LONG>(mask));
+            InterlockedExchange(
+                &g_guardDeadline,
+                static_cast<LONG>(GetTickCount() + kPendingSendTimeoutMs));
+            InterlockedExchange(&g_guardResponsePending, 1);
         } else if (phase == kWaitingRefresh) {
             uint32_t ignoredMask = 0;
             if (!ParseGuardPanel(payload, payloadLength, ignoredMask)) return;
@@ -4215,6 +4260,8 @@ void Tick()
         ClearGuardState();
     }
 
+    ConsumePendingActions();
+
     const DWORD nextQuery =
         static_cast<DWORD>(g_nextQueryTick);
     if (nextQuery != 0 && !TimeReached(now, nextQuery)) {
@@ -4237,6 +4284,10 @@ void Tick()
         static_cast<LONG>(now + kResponseTimeoutMs));
     InterlockedExchange(&g_countryPendingRefreshes, 0);
     InterlockedExchange(&g_guardPendingRefreshes, 0);
+    InterlockedExchange(&g_countryResponsePending, 0);
+    InterlockedExchange(&g_countryPendingMask, 0);
+    InterlockedExchange(&g_guardResponsePending, 0);
+    InterlockedExchange(&g_guardPendingMask, 0);
     InterlockedExchange(&g_countryPhase, kWaitingInitial);
     InterlockedExchange(&g_guardPhase, kWaitingInitial);
     SendPacket(kCountryQueryOpcode, nullptr, 0);
@@ -11929,6 +11980,18 @@ void ClearOutputs(bool clearSkipList)
     }
 }
 
+void OnEnabledChanged(LONG enabled)
+{
+    if (enabled != 0) {
+        return;
+    }
+
+    ClearOutputs(true);
+    InterlockedExchange(&g_waitConfig, 0);
+    InterlockedExchange(&g_waitTick, 0);
+    ClearTaskId(g_waitTaskId);
+}
+
 uint32_t RankType(uint32_t rewardType)
 {
     switch (rewardType) {
@@ -12193,7 +12256,8 @@ bool ParseTask(Reader& reader, uint32_t mode, uint32_t index, uint32_t count)
 
 void Handle4B49(const BYTE* payload, uint32_t payloadLength)
 {
-    if (ReadGameU32(g_mainBase + 0x2311F0) == 0) {
+    if (TaskDispatchUi::g_switch == 0 ||
+        ReadGameU32(g_mainBase + 0x2311F0) == 0) {
         return;
     }
 
@@ -12249,7 +12313,8 @@ void Handle4B49(const BYTE* payload, uint32_t payloadLength)
 
 void Handle4B4B(const BYTE* payload, uint32_t payloadLength)
 {
-    if (ReadGameU32(g_mainBase + 0x2311F0) == 0) {
+    if (TaskDispatchUi::g_switch == 0 ||
+        ReadGameU32(g_mainBase + 0x2311F0) == 0) {
         return;
     }
 
@@ -12301,7 +12366,8 @@ void WriteLog(const wchar_t* text)
 void SendTick()
 {
     InterlockedIncrement(&g_senderTickCount);
-    if (ReadGameU32(g_mainBase + 0x2311F0) == 0) {
+    if (TaskDispatchUi::g_switch == 0 ||
+        ReadGameU32(g_mainBase + 0x2311F0) == 0) {
         InterlockedExchange(&g_waitConfig, 0);
         InterlockedExchange(&g_skipCount, 0);
         return;
@@ -12545,6 +12611,8 @@ bool LoadTaskDispatchSwitch()
             (length == 1 && value[0] == missingMarker[0] && value[1] == L'\0');
         if (missing) {
             InterlockedExchange(&g_switch, 1);
+            TaskDispatch::OnEnabledChanged(1);
+            WriteSwitch(1);
             return PersistTaskDispatchSwitch(1);
         }
 
@@ -12554,6 +12622,8 @@ bool LoadTaskDispatchSwitch()
             1,
             path) != 0 ? 1 : 0;
         InterlockedExchange(&g_switch, enabled);
+        TaskDispatch::OnEnabledChanged(enabled);
+        WriteSwitch(static_cast<uint32_t>(enabled));
         InterlockedExchange(&g_taskDispatchKeyReady, 1);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -12924,6 +12994,7 @@ void SyncSwitch()
     const LRESULT checked = SendMessageW(g_checkboxHwnd, BM_GETCHECK, 0, 0);
     const LONG value = checked != 0 ? 1 : 0;
     InterlockedExchange(&g_switch, value);
+    TaskDispatch::OnEnabledChanged(value);
     WriteSwitch(static_cast<uint32_t>(value));
     if (value != 0 && g_lastValue == 0) {
         IncSwitchOnCounter();
@@ -13664,6 +13735,33 @@ struct EnumState
     int bestTop = INT_MAX;
 };
 
+HWND g_ownSettingsHwnd = nullptr;
+
+BOOL CALLBACK FindOwnSettingsProc(HWND hwnd, LPARAM)
+{
+    DWORD processId = 0;
+    GetWindowThreadProcessId(hwnd, &processId);
+    if (processId != GetCurrentProcessId()) {
+        return TRUE;
+    }
+
+    wchar_t title[64]{};
+    GetWindowTextW(hwnd, title, _countof(title));
+    if (std::wcscmp(title, kSettingsTitle) != 0) {
+        return TRUE;
+    }
+
+    g_ownSettingsHwnd = hwnd;
+    return FALSE;
+}
+
+HWND FindOwnSettingsWindow()
+{
+    g_ownSettingsHwnd = nullptr;
+    EnumWindows(FindOwnSettingsProc, 0);
+    return g_ownSettingsHwnd;
+}
+
 BOOL CALLBACK EnumChildProc(HWND hwnd, LPARAM lParam)
 {
     EnumState* state = reinterpret_cast<EnumState*>(lParam);
@@ -13712,7 +13810,7 @@ BOOL CALLBACK EnumChildProc(HWND hwnd, LPARAM lParam)
 
 bool FindAndInstall()
 {
-    g_settingsHwnd = FindWindowW(nullptr, kSettingsTitle);
+    g_settingsHwnd = FindOwnSettingsWindow();
     if (!g_settingsHwnd) {
         return false;
     }
@@ -13812,14 +13910,12 @@ DWORD WINAPI SetupThread(LPVOID)
 {
     InterlockedIncrement(&g_hitCount);
     InterlockedExchange(&g_status, 1);
-    InterlockedExchange(&g_switch, 1);
-    InterlockedExchange(&g_lastValue, 1);
-    WriteSwitch(1);
-    if (g_mainBase != 0) {
-        *reinterpret_cast<volatile uint32_t*>(g_mainBase + 0x2311F4) = 1;
-    }
+    InterlockedExchange(&g_switch, 0);
+    InterlockedExchange(&g_lastValue, 0);
+    WriteSwitch(0);
+    TaskDispatch::OnEnabledChanged(0);
 
-    for (int i = 0; i < 30; ++i) {
+    for (;;) {
         if (g_teamBattleRewardKeyReady == 0) {
             LoadTeamBattleRewardSwitch();
         }
@@ -13842,11 +13938,8 @@ DWORD WINAPI SetupThread(LPVOID)
         if (FindAndInstall()) {
             return 0;
         }
-        Sleep(100);
+        Sleep(250);
     }
-
-    InterlockedExchange(&g_status, -1);
-    return 0;
 }
 
 void Start()
