@@ -6071,6 +6071,9 @@ void ResetSchedule()
 
 void StartTimer()
 {
+    if (LauncherGate::GetRushPermission() != 2) {
+        return;
+    }
     if (g_enabled == 0 || g_timerArmed != 0 || !g_timerHwnd || !IsWindow(g_timerHwnd)) {
         return;
     }
@@ -6116,6 +6119,10 @@ __declspec(noinline) void __stdcall EnsureTimer(void* owner)
 
 __declspec(noinline) void __stdcall Tick()
 {
+    if (LauncherGate::GetRushPermission() != 2) {
+        ResetSchedule();
+        return;
+    }
     if (g_enabled == 0) {
         ResetSchedule();
         return;
@@ -8884,6 +8891,11 @@ BYTE* GroupPtr(size_t index)
     return g_groups + index * kGroupStride;
 }
 
+bool RushPermissionAllowed()
+{
+    return LauncherGate::GetRushPermission() == 2;
+}
+
 void ResetDashState()
 {
     InterlockedExchange(&g_phase, 0);
@@ -9518,8 +9530,17 @@ void SendCurrentPhase()
 
 void DashTickImpl()
 {
-    StateFix();
     InterlockedExchange(&g_action, 0);
+    if (!RushPermissionAllowed()) {
+        InterlockedExchange(&g_lureSwitch, 0);
+        InterlockedExchange(&g_showFlag, 0);
+        ResetDashState();
+        InterlockedExchange(&g_originalNextTick, 0);
+        InterlockedExchange(&g_action, 1);
+        return;
+    }
+
+    StateFix();
     if (ReadGameU32(g_mainBase + 0x230284) == 0) {
         InterlockedExchange(&g_showFlag, 0);
         ResetDashState();
@@ -9996,19 +10017,34 @@ void ApplyButtonStates()
     EnsureSlowLureKeyReady();
     EnsureCloseAutoKeyReady();
 
+    const bool rushAllowed = LauncherGate::GetRushPermission() == 2;
+    if (!rushAllowed) {
+        InterlockedExchange(&AutoLureDash::g_fallbackSwitch, 0);
+        InterlockedExchange(&AutoLureDash::g_slowLureSwitch, 0);
+        InterlockedExchange(&AutoBattleOff::g_enabled, 0);
+        AutoBattleOff::StopTimer();
+    }
     if (g_rushCheckboxHwnd && IsWindow(g_rushCheckboxHwnd)) {
+        if (!rushAllowed) {
+            InterlockedExchange(&AutoLureDash::g_lureSwitch, 0);
+        }
         SendMessageW(
             g_rushCheckboxHwnd,
             BM_SETCHECK,
             AutoLureDash::g_lureSwitch != 0 ? BST_CHECKED : BST_UNCHECKED,
             0);
+        EnableWindow(g_rushCheckboxHwnd, rushAllowed);
     }
     if (g_retreatCheckboxHwnd && IsWindow(g_retreatCheckboxHwnd)) {
+        if (!rushAllowed) {
+            InterlockedExchange(&AutoLureDash::g_fallbackSwitch, 0);
+        }
         SendMessageW(
             g_retreatCheckboxHwnd,
             BM_SETCHECK,
             AutoLureDash::g_fallbackSwitch != 0 ? BST_CHECKED : BST_UNCHECKED,
             0);
+        EnableWindow(g_retreatCheckboxHwnd, rushAllowed);
     }
     if (g_slowLureCheckboxHwnd && IsWindow(g_slowLureCheckboxHwnd)) {
         SendMessageW(
@@ -10016,6 +10052,7 @@ void ApplyButtonStates()
             BM_SETCHECK,
             AutoLureDash::g_slowLureSwitch != 0 ? BST_CHECKED : BST_UNCHECKED,
             0);
+        EnableWindow(g_slowLureCheckboxHwnd, rushAllowed);
     }
     if (g_closeAutoCheckboxHwnd && IsWindow(g_closeAutoCheckboxHwnd)) {
         SendMessageW(
@@ -10023,24 +10060,43 @@ void ApplyButtonStates()
             BM_SETCHECK,
             AutoBattleOff::g_enabled != 0 ? BST_CHECKED : BST_UNCHECKED,
             0);
+        EnableWindow(g_closeAutoCheckboxHwnd, rushAllowed);
     }
 }
 
 void SyncSwitchFromButton(UINT controlId)
 {
     if (controlId == kRushCheckboxId && g_rushCheckboxHwnd && IsWindow(g_rushCheckboxHwnd)) {
+        if (LauncherGate::GetRushPermission() != 2) {
+            InterlockedExchange(&AutoLureDash::g_lureSwitch, 0);
+            SendMessageW(g_rushCheckboxHwnd, BM_SETCHECK, BST_UNCHECKED, 0);
+            EnableWindow(g_rushCheckboxHwnd, FALSE);
+            return;
+        }
         const LONG value = SendMessageW(g_rushCheckboxHwnd, BM_GETCHECK, 0, 0) != 0 ? 1 : 0;
         InterlockedExchange(&AutoLureDash::g_lureSwitch, value);
         InterlockedExchange(&AutoLureDash::g_configLastLure, value);
         InterlockedExchange(&AutoLureDash::g_showFlag, 0);
         PersistSwitch(AutoLureDash::kLureKey, value);
     } else if (controlId == kRetreatCheckboxId && g_retreatCheckboxHwnd && IsWindow(g_retreatCheckboxHwnd)) {
+        if (LauncherGate::GetRushPermission() != 2) {
+            InterlockedExchange(&AutoLureDash::g_fallbackSwitch, 0);
+            SendMessageW(g_retreatCheckboxHwnd, BM_SETCHECK, BST_UNCHECKED, 0);
+            EnableWindow(g_retreatCheckboxHwnd, FALSE);
+            return;
+        }
         const LONG value = SendMessageW(g_retreatCheckboxHwnd, BM_GETCHECK, 0, 0) != 0 ? 1 : 0;
         InterlockedExchange(&AutoLureDash::g_fallbackSwitch, value);
         InterlockedExchange(&AutoLureDash::g_configLastFallback, value);
         InterlockedExchange(&AutoLureDash::g_showFlag, 0);
         PersistSwitch(AutoLureDash::kFallbackKey, value);
     } else if (controlId == kSlowLureCheckboxId && g_slowLureCheckboxHwnd && IsWindow(g_slowLureCheckboxHwnd)) {
+        if (LauncherGate::GetRushPermission() != 2) {
+            InterlockedExchange(&AutoLureDash::g_slowLureSwitch, 0);
+            SendMessageW(g_slowLureCheckboxHwnd, BM_SETCHECK, BST_UNCHECKED, 0);
+            EnableWindow(g_slowLureCheckboxHwnd, FALSE);
+            return;
+        }
         const LONG value = SendMessageW(g_slowLureCheckboxHwnd, BM_GETCHECK, 0, 0) != 0 ? 1 : 0;
         InterlockedExchange(&AutoLureDash::g_slowLureSwitch, value);
         InterlockedExchange(&AutoLureDash::g_configLastSlowLure, value);
@@ -10048,6 +10104,13 @@ void SyncSwitchFromButton(UINT controlId)
             InterlockedExchange(&g_slowLureKeyReady, 1);
         }
     } else if (controlId == kCloseAutoCheckboxId && g_closeAutoCheckboxHwnd && IsWindow(g_closeAutoCheckboxHwnd)) {
+        if (LauncherGate::GetRushPermission() != 2) {
+            InterlockedExchange(&AutoBattleOff::g_enabled, 0);
+            AutoBattleOff::StopTimer();
+            SendMessageW(g_closeAutoCheckboxHwnd, BM_SETCHECK, BST_UNCHECKED, 0);
+            EnableWindow(g_closeAutoCheckboxHwnd, FALSE);
+            return;
+        }
         const LONG value = SendMessageW(g_closeAutoCheckboxHwnd, BM_GETCHECK, 0, 0) != 0 ? 1 : 0;
         InterlockedExchange(&AutoBattleOff::g_enabled, value);
         if (value != 0) {

@@ -19,6 +19,10 @@ constexpr wchar_t kMappingName[] = L"Local\\9sLauncherGate_v1";
 constexpr wchar_t kMutexName[] = L"Local\\9sLauncherGateMutex_v1";
 constexpr wchar_t kLauncherTitle[] = L"9s啟動器";
 constexpr wchar_t kTestLauncherTitle[] = L"9s啟動器（測試）";
+constexpr wchar_t kPermissionMappingName[] = L"Local\\9sLauncherPermission_v1";
+constexpr wchar_t kPermissionMutexName[] = L"Local\\9sLauncherPermissionMutex_v1";
+constexpr uint32_t kPermissionMagic = 0x39535052u; // "PRS9"
+constexpr uint32_t kPermissionVersion = 1;
 
 #pragma pack(push, 8)
 struct GateState
@@ -35,13 +39,30 @@ struct GateState
 
 static_assert(sizeof(GateState) == 1056, "GateState layout must match 9s launcher");
 
+#pragma pack(push, 8)
+struct PermissionState
+{
+    uint32_t magic;
+    uint32_t version;
+    uint32_t launcherPid;
+    uint32_t permission;
+    uint64_t token;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(PermissionState) == 24, "PermissionState layout must match 9s launcher");
+
 HANDLE g_mapping = nullptr;
 void* g_view = nullptr;
 HANDLE g_mutex = nullptr;
+HANDLE g_permissionMapping = nullptr;
+void* g_permissionView = nullptr;
+HANDLE g_permissionMutex = nullptr;
 uint64_t g_token = 0;
 DWORD g_launcherPid = 0;
 HWND g_launcherHwnd = nullptr;
 volatile LONG g_watchdogStop = 0;
+volatile LONG g_rushPermission = 1;
 
 bool ReadState(GateState& state)
 {
@@ -167,8 +188,60 @@ bool ValidateState(const GateState& state, DWORD selfPid)
     return true;
 }
 
+bool ReadPermissionState(PermissionState& state)
+{
+    if (!g_permissionView)
+        return false;
+
+    if (g_permissionMutex)
+    {
+        const DWORD wait = WaitForSingleObject(g_permissionMutex, INFINITE);
+        if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED)
+            return false;
+    }
+
+    std::memcpy(&state, g_permissionView, sizeof(state));
+    if (g_permissionMutex)
+        ReleaseMutex(g_permissionMutex);
+    return true;
+}
+
+uint32_t ReadRushPermission()
+{
+    PermissionState state{};
+    if (!ReadPermissionState(state) ||
+        state.magic != kPermissionMagic ||
+        state.version != kPermissionVersion ||
+        state.token != g_token ||
+        state.launcherPid != g_launcherPid)
+    {
+        return 1;
+    }
+    return state.permission == 2 ? 2 : 1;
+}
+
+void RefreshRushPermission()
+{
+    InterlockedExchange(&g_rushPermission, static_cast<LONG>(ReadRushPermission()));
+}
+
 void CloseGateHandles()
 {
+    if (g_permissionView)
+    {
+        UnmapViewOfFile(g_permissionView);
+        g_permissionView = nullptr;
+    }
+    if (g_permissionMutex)
+    {
+        CloseHandle(g_permissionMutex);
+        g_permissionMutex = nullptr;
+    }
+    if (g_permissionMapping)
+    {
+        CloseHandle(g_permissionMapping);
+        g_permissionMapping = nullptr;
+    }
     if (g_view)
     {
         UnmapViewOfFile(g_view);
@@ -205,6 +278,7 @@ DWORD WINAPI WatchdogThread(LPVOID)
         if (ok)
         {
             failures = 0;
+            RefreshRushPermission();
             continue;
         }
 
@@ -267,6 +341,19 @@ bool ValidateAndStart()
     g_token = state.token;
     g_launcherPid = state.launcherPid;
 
+    g_permissionMapping = OpenFileMappingW(FILE_MAP_READ, FALSE, kPermissionMappingName);
+    if (g_permissionMapping)
+    {
+        g_permissionView = MapViewOfFile(
+            g_permissionMapping,
+            FILE_MAP_READ,
+            0,
+            0,
+            sizeof(PermissionState));
+        g_permissionMutex = OpenMutexW(SYNCHRONIZE, FALSE, kPermissionMutexName);
+    }
+    RefreshRushPermission();
+
     HANDLE watchdog = CreateThread(nullptr, 0, WatchdogThread, nullptr, 0, nullptr);
     if (!watchdog)
     {
@@ -275,6 +362,11 @@ bool ValidateAndStart()
     }
     CloseHandle(watchdog);
     return true;
+}
+
+uint32_t GetRushPermission()
+{
+    return g_rushPermission == 2 ? 2 : 1;
 }
 
 void TerminateSelf()
