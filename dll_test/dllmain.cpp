@@ -8713,6 +8713,18 @@ bool HasRushAdvantage()
     return right >= left * 2;
 }
 
+void ResetForWorldChange()
+{
+    InterlockedExchange(&g_leftCount, 0);
+    InterlockedExchange(&g_rightCount, 0);
+    InterlockedExchange(&g_location, 0);
+    InterlockedExchange(&g_rushRatio, 0);
+    InterlockedExchange(&g_lastCity, 0);
+    InterlockedExchange(&g_cityAttackers, 0);
+    InterlockedExchange(&g_cityDefenders, 0);
+    InterlockedExchange(&g_parseError, 0);
+}
+
 }
 
 namespace WorldCityBattle
@@ -8881,6 +8893,12 @@ bool IsFighting(uint32_t cityId, bool& known)
     return state == kCityFighting;
 }
 
+void ResetForWorldChange()
+{
+    std::memset(const_cast<BYTE*>(g_cityStates), kCityUnknown, sizeof(g_cityStates));
+    std::memset(const_cast<LONG*>(g_cityUpdateTicks), 0, sizeof(g_cityUpdateTicks));
+}
+
 }
 
 namespace AutoLureDash
@@ -8902,6 +8920,18 @@ void ResetDashState()
     InterlockedExchange(&g_groupCount, 0);
     InterlockedExchange(&g_groupIndex, 0);
     InterlockedExchange(&g_scanNextTick, 0);
+}
+
+void ResetForWorldChange()
+{
+    ResetDashState();
+    InterlockedExchange(&g_nextTick, 0);
+    InterlockedExchange(&g_originalNextTick, 0);
+    InterlockedExchange(&g_hasWaiting, 0);
+    InterlockedExchange(&g_hasMoveReady, 0);
+    InterlockedExchange(&g_waitingNoRush, 0);
+    InterlockedExchange(&g_action, 1);
+    std::memset(g_groups, 0, sizeof(g_groups));
 }
 
 uint32_t ReadGroupU32(BYTE* group, size_t offset)
@@ -9842,6 +9872,75 @@ bool BuildResumeCode(uintptr_t base, CodeBuffer& code)
         AppendByte(code, 0x6A) && AppendByte(code, 0x04) &&
         AppendMovEdiEcx(code) &&
         AppendRel32Instruction(code, 0xE9, base + 0x412F5);
+}
+
+}
+
+namespace WorldTransition
+{
+enum WorldKind : LONG
+{
+    kUnknown = 0,
+    kNormal = 1,
+    kCross = 2,
+    kDynasty = 3,
+    kJiuDing = 4,
+};
+
+volatile LONG g_worldKind = kUnknown;
+
+WorldKind ClassifyPacket(uint32_t packet)
+{
+    switch (packet) {
+    case 0x1B33:
+    case 0x1B36:
+        return kNormal;
+    case 0x2818:
+    case 0x281B:
+    case 0x3EF0:
+    case 0x4545:
+        return kCross;
+    case 0x3B20:
+    case 0x3B21:
+        return kDynasty;
+    case 0x4ECB:
+    case 0x4ECD:
+    case 0x4ECF:
+    case 0x4ED0:
+    case 0x4ED1:
+    case 0x4ED2:
+    case 0x4ED4:
+    case 0x4ED5:
+    case 0x4ED7:
+    case 0x4ED9:
+    case 0x4EDC:
+    case 0x4EDE:
+    case 0x4EE1:
+    case 0x4EE4:
+    case 0x4EE7:
+        return kJiuDing;
+    default:
+        return kUnknown;
+    }
+}
+
+void HandleRecvPacket(uint32_t opcode)
+{
+    const WorldKind nextKind = ClassifyPacket(opcode & 0xFFFF);
+    if (nextKind == kUnknown) {
+        return;
+    }
+
+    const LONG previousKind = InterlockedExchange(
+        &g_worldKind,
+        static_cast<LONG>(nextKind));
+    if (previousKind == static_cast<LONG>(nextKind)) {
+        return;
+    }
+
+    AlBattle::ResetForWorldChange();
+    WorldCityBattle::ResetForWorldChange();
+    AutoLureDash::ResetForWorldChange();
 }
 
 }
@@ -20568,6 +20667,7 @@ __declspec(noinline) void __stdcall DispatchHook(uint32_t opcode, const BYTE* pa
     }
 
     ::AutoOpenRecvDispatch(opcode);
+    WorldTransition::HandleRecvPacket(opcode);
     NativeWash::HandleRecvPacket(opcode, payload, payloadLength);
     AutoExpBook::HandleRecvPacket(opcode, payload, payloadLength);
     AutoOpenBox::HandleRecvPacket(opcode, payload, payloadLength);
