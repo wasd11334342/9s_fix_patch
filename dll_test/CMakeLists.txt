@@ -22,3 +22,15 @@ add_library(MyPatch SHARED
 target_compile_features(MyPatch PRIVATE cxx_std_17)
 target_compile_options(MyPatch PRIVATE /utf-8)
 target_link_libraries(MyPatch PRIVATE MbedTLS::mbedtls Psapi Gdiplus Ole32 OleAut32 OleAcc Crypt32)
+
+if(MSVC)
+    target_compile_options(MyPatch PRIVATE
+        $<$<CONFIG:Release>:/Zi>)
+
+    target_link_options(MyPatch PRIVATE
+        $<$<CONFIG:Release>:/DEBUG:FULL>)
+
+    set_target_properties(MyPatch PROPERTIES
+        PDB_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>"
+        PDB_NAME "MyPatch")
+endif()
