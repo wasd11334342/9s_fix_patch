@@ -344,6 +344,7 @@ namespace TaskDispatchUi
 {
 extern volatile LONG g_dianFengZhuLuSwitch;
 extern volatile LONG g_huanJingSwitch;
+extern volatile LONG g_crossJiudingRewardSwitch;
 extern volatile LONG g_crossArenaSignupSwitch;
 extern volatile LONG g_supremeVoteSwitch;
 bool TryGetConfigPath(const wchar_t** pathOut);
@@ -2761,6 +2762,306 @@ void Tick()
 
 }
 
+namespace CrossJiudingReward
+{
+constexpr uint32_t kEnterOpcode = 20170;
+constexpr uint32_t kOpenMapOpcode = 20171;
+constexpr uint32_t kNoticePanelOpcode = 20178;
+constexpr uint32_t kProvisionPanelOpcode = 20192;
+constexpr uint32_t kProvisionPanelResultOpcode = 20193;
+constexpr uint32_t kProvisionRewardOpcode = 20194;
+constexpr DWORD kResponseTimeoutMs = 15000;
+constexpr DWORD kRetryDelayMs = 60000;
+constexpr int32_t kMaxServerWaitSeconds = 7 * 24 * 60 * 60;
+
+enum State : LONG
+{
+    kIdle = 0,
+    kWaitingEntry = 1,
+    kSendPanel = 2,
+    kWaitingPanel = 3,
+    kSendClaim = 4,
+    kWaitingClaim = 5,
+};
+
+struct PacketReader
+{
+    const BYTE* cursor = nullptr;
+    const BYTE* end = nullptr;
+
+    bool ReadU16(uint16_t& value)
+    {
+        if (!cursor || cursor + 2 > end) {
+            return false;
+        }
+        value = ReadBe16Unaligned(cursor);
+        cursor += 2;
+        return true;
+    }
+
+    bool ReadU32(uint32_t& value)
+    {
+        if (!cursor || cursor + 4 > end) {
+            return false;
+        }
+        value = ReadBe32Unaligned(cursor);
+        cursor += 4;
+        return true;
+    }
+
+    bool Skip(size_t length)
+    {
+        if (!cursor || length > static_cast<size_t>(end - cursor)) {
+            return false;
+        }
+        cursor += length;
+        return true;
+    }
+
+    bool SkipUtf()
+    {
+        uint16_t length = 0;
+        return ReadU16(length) && Skip(length);
+    }
+
+    bool AtEnd() const
+    {
+        return cursor == end;
+    }
+};
+
+volatile LONG g_tickRunning = 0;
+volatile LONG g_wasEnabled = 0;
+volatile LONG g_state = kIdle;
+volatile LONG g_deadlineTick = 0;
+volatile LONG g_nextTick = 0;
+volatile LONG g_pendingLogCount = 0;
+volatile LONG g_parseErrorCount = 0;
+volatile LONG g_entryQueryCount = 0;
+volatile LONG g_panelQueryCount = 0;
+volatile LONG g_claimCount = 0;
+volatile LONG g_successCount = 0;
+
+const wchar_t kLogFormat[] = L"%s";
+const wchar_t kRewardLog[] = L"\x4E5D\x9F0E\x9818\x734E";
+
+bool IsEnabled()
+{
+    return TaskDispatchUi::g_crossJiudingRewardSwitch != 0;
+}
+
+bool TickReached(DWORD now, LONG target)
+{
+    return target == 0 || static_cast<LONG>(now - static_cast<DWORD>(target)) >= 0;
+}
+
+void SendPacket(uint32_t opcode)
+{
+    using SendPacketFn = void(__stdcall*)(uint32_t, const void*, uint32_t);
+    SendPacketFn sendPacket = reinterpret_cast<SendPacketFn>(g_mainBase + 0x4A360);
+    sendPacket(opcode, nullptr, 0);
+}
+
+void ScheduleFromServerSeconds(DWORD now, int32_t seconds)
+{
+    DWORD target = NextLocalDay0101Tick();
+    if (seconds > 0 && seconds <= kMaxServerWaitSeconds) {
+        target = now + (static_cast<DWORD>(seconds) + 1) * 1000;
+    }
+    InterlockedExchange(&g_nextTick, static_cast<LONG>(target));
+}
+
+bool ParseNoticePanel(const BYTE* payload, uint32_t payloadLength, int32_t& leftTime)
+{
+    if (!payload || payloadLength < 8) {
+        return false;
+    }
+    PacketReader reader{ payload, payload + payloadLength };
+    uint32_t rawLeftTime = 0;
+    uint16_t ruleCount = 0;
+    if (!reader.ReadU32(rawLeftTime) || !reader.ReadU16(ruleCount)) {
+        return false;
+    }
+    for (uint16_t index = 0; index < ruleCount; ++index) {
+        if (!reader.SkipUtf()) {
+            return false;
+        }
+    }
+    if (!reader.SkipUtf() || !reader.AtEnd()) {
+        return false;
+    }
+    leftTime = static_cast<int32_t>(rawLeftTime);
+    return true;
+}
+
+bool ParseProvisionPanel(const BYTE* payload, uint32_t payloadLength, int32_t& leftTime)
+{
+    if (!payload || payloadLength < 18) {
+        return false;
+    }
+    PacketReader reader{ payload, payload + payloadLength };
+    uint32_t countryId = 0;
+    uint32_t cityCount = 0;
+    uint32_t rawLeftTime = 0;
+    uint16_t bonusCount = 0;
+    if (!reader.ReadU32(countryId) ||
+        !reader.SkipUtf() ||
+        !reader.SkipUtf() ||
+        !reader.ReadU32(cityCount) ||
+        !reader.ReadU32(rawLeftTime) ||
+        !reader.ReadU16(bonusCount)) {
+        return false;
+    }
+    for (uint16_t index = 0; index < bonusCount; ++index) {
+        if (!reader.Skip(6) || !reader.SkipUtf()) {
+            return false;
+        }
+    }
+    if (!reader.SkipUtf() || !reader.SkipUtf() || !reader.AtEnd()) {
+        return false;
+    }
+    leftTime = static_cast<int32_t>(rawLeftTime);
+    return true;
+}
+
+void DrainPendingLog()
+{
+    LONG count = InterlockedExchange(&g_pendingLogCount, 0);
+    while (count-- > 0) {
+        GameLog::Write(kLogFormat, kRewardLog);
+    }
+}
+
+void ResetState()
+{
+    InterlockedExchange(&g_state, kIdle);
+    InterlockedExchange(&g_deadlineTick, 0);
+    InterlockedExchange(&g_nextTick, 0);
+}
+
+void OnEnabledChanged(LONG enabled)
+{
+    InterlockedExchange(&g_wasEnabled, enabled != 0 ? 1 : 0);
+    ResetState();
+}
+
+void HandleRecvPacket(uint32_t opcode, const BYTE* payload, uint32_t payloadLength)
+{
+    const uint32_t packetOpcode = opcode & 0xFFFF;
+    const LONG state = g_state;
+    const DWORD now = GetGameTick();
+
+    if (packetOpcode == kOpenMapOpcode && state == kWaitingEntry) {
+        InterlockedExchange(&g_deadlineTick, 0);
+        InterlockedExchange(&g_state, kSendPanel);
+        return;
+    }
+
+    if (packetOpcode == kNoticePanelOpcode && state == kWaitingEntry) {
+        int32_t leftTime = 0;
+        if (!ParseNoticePanel(payload, payloadLength, leftTime)) {
+            InterlockedIncrement(&g_parseErrorCount);
+            leftTime = 0;
+        }
+        ScheduleFromServerSeconds(now, leftTime);
+        InterlockedExchange(&g_deadlineTick, 0);
+        InterlockedExchange(&g_state, kIdle);
+        return;
+    }
+
+    if (packetOpcode != kProvisionPanelResultOpcode ||
+        (state != kWaitingPanel && state != kWaitingClaim)) {
+        return;
+    }
+
+    int32_t leftTime = 0;
+    if (!ParseProvisionPanel(payload, payloadLength, leftTime)) {
+        InterlockedIncrement(&g_parseErrorCount);
+        InterlockedExchange(&g_nextTick, static_cast<LONG>(now + kRetryDelayMs));
+        InterlockedExchange(&g_deadlineTick, 0);
+        InterlockedExchange(&g_state, kIdle);
+        return;
+    }
+
+    if (state == kWaitingClaim) {
+        InterlockedIncrement(&g_pendingLogCount);
+        InterlockedIncrement(&g_successCount);
+    }
+
+    InterlockedExchange(&g_deadlineTick, 0);
+    if (leftTime <= 0) {
+        InterlockedExchange(&g_state, kSendClaim);
+    } else {
+        ScheduleFromServerSeconds(now, leftTime);
+        InterlockedExchange(&g_state, kIdle);
+    }
+}
+
+void TickImpl()
+{
+    DrainPendingLog();
+    if (!IsEnabled()) {
+        if (InterlockedExchange(&g_wasEnabled, 0) != 0) {
+            ResetState();
+        }
+        return;
+    }
+    if (InterlockedExchange(&g_wasEnabled, 1) == 0) {
+        ResetState();
+    }
+
+    const DWORD now = GetGameTick();
+    LONG state = g_state;
+    if ((state == kWaitingEntry || state == kWaitingPanel || state == kWaitingClaim) &&
+        TickReached(now, g_deadlineTick)) {
+        if (state == kWaitingEntry) {
+            InterlockedExchange(&g_nextTick, static_cast<LONG>(NextLocalDay0101Tick()));
+        } else {
+            InterlockedExchange(&g_nextTick, static_cast<LONG>(now + kRetryDelayMs));
+        }
+        InterlockedExchange(&g_deadlineTick, 0);
+        InterlockedExchange(&g_state, kIdle);
+        state = kIdle;
+    }
+
+    if (state == kSendPanel) {
+        InterlockedExchange(&g_deadlineTick, static_cast<LONG>(now + kResponseTimeoutMs));
+        InterlockedExchange(&g_state, kWaitingPanel);
+        InterlockedIncrement(&g_panelQueryCount);
+        SendPacket(kProvisionPanelOpcode);
+        return;
+    }
+    if (state == kSendClaim) {
+        InterlockedExchange(&g_deadlineTick, static_cast<LONG>(now + kResponseTimeoutMs));
+        InterlockedExchange(&g_state, kWaitingClaim);
+        InterlockedIncrement(&g_claimCount);
+        SendPacket(kProvisionRewardOpcode);
+        return;
+    }
+    if (state != kIdle || !TickReached(now, g_nextTick)) {
+        return;
+    }
+
+    InterlockedExchange(&g_deadlineTick, static_cast<LONG>(now + kResponseTimeoutMs));
+    InterlockedExchange(&g_state, kWaitingEntry);
+    InterlockedIncrement(&g_entryQueryCount);
+    SendPacket(kEnterOpcode);
+}
+
+void Tick()
+{
+    if (InterlockedCompareExchange(&g_tickRunning, 1, 0) != 0) {
+        return;
+    }
+    __try {
+        TickImpl();
+    } __finally {
+        InterlockedExchange(&g_tickRunning, 0);
+    }
+}
+
+}
+
 namespace BattleToken
 {
 void Tick();
@@ -2788,6 +3089,13 @@ bool BuildCode(uintptr_t base, CodeBuffer& code);
 }
 
 namespace TeamBattleReward
+{
+void Tick();
+void HandleRecvPacket(uint32_t opcode, const BYTE* payload, uint32_t payloadLength);
+void OnEnabledChanged(LONG enabled);
+}
+
+namespace CrossJiudingReward
 {
 void Tick();
 void HandleRecvPacket(uint32_t opcode, const BYTE* payload, uint32_t payloadLength);
@@ -4313,6 +4621,7 @@ constexpr UINT kHuanJingCheckboxId = 0x7B09;
 constexpr UINT kCrossLeagueSignupCheckboxId = 0x7B0D;
 constexpr UINT kCrossArenaSignupCheckboxId = 0x7B0E;
 constexpr UINT kSupremeVoteCheckboxId = 0x7B0F;
+constexpr UINT kCrossJiudingRewardCheckboxId = 0x7B10;
 constexpr UINT kPrivateMessage = 0x8439;
 constexpr UINT kTimerId = 0x843A;
 const wchar_t kBattleTokenConfigSection[] = L"MAIN";
@@ -4325,6 +4634,7 @@ const wchar_t kHuanJingConfigKey[] = L"bHuanJing";
 const wchar_t kCrossLeagueSignupConfigKey[] = L"bCrossLeagueSignup";
 const wchar_t kCrossArenaSignupConfigKey[] = L"bCrossArenaSignup";
 const wchar_t kSupremeVoteConfigKey[] = L"bSupremeVote";
+const wchar_t kCrossJiudingRewardConfigKey[] = L"bCrossJiudingReward";
 const wchar_t kCrossLeagueGroupText[] = L"\x8DE8\x670D";
 const wchar_t kCrossLeagueSignupCheckboxText[] =
     L"\x806F\x76DF\x722D\x9738\x5831\x540D";
@@ -4332,6 +4642,8 @@ const wchar_t kCrossArenaSignupCheckboxText[] =
     L"\x722D\x9738\x8CFD\x5831\x540D";
 const wchar_t kSupremeVoteCheckboxText[] =
     L"\x722D\x9738\x8CFD\x6295\x7968";
+const wchar_t kCrossJiudingRewardCheckboxText[] =
+    L"\x4E5D\x9F0E\x9818\x734E";
 const wchar_t kCrossArenaAnchorText[] = L"\x7AF6\x6280\x5834";
 
 volatile LONG g_started = 0;
@@ -4344,6 +4656,7 @@ volatile LONG g_huanJingSwitch = 1;
 volatile LONG g_crossLeagueSignupSwitch = 0;
 volatile LONG g_crossArenaSignupSwitch = 0;
 volatile LONG g_supremeVoteSwitch = 0;
+volatile LONG g_crossJiudingRewardSwitch = 0;
 volatile LONG g_lastValue = 0;
 volatile LONG g_hitCount = 0;
 volatile LONG g_status = 0;
@@ -4356,6 +4669,7 @@ volatile LONG g_huanJingKeyReady = 0;
 volatile LONG g_crossLeagueSignupKeyReady = 0;
 volatile LONG g_crossArenaSignupKeyReady = 0;
 volatile LONG g_supremeVoteKeyReady = 0;
+volatile LONG g_crossJiudingRewardKeyReady = 0;
 volatile LONG g_taskDispatchDirty = 0;
 volatile LONG g_battleTokenDirty = 0;
 volatile LONG g_zhaoXianNaKeDirty = 0;
@@ -4365,6 +4679,7 @@ volatile LONG g_huanJingDirty = 0;
 volatile LONG g_crossLeagueSignupDirty = 0;
 volatile LONG g_crossArenaSignupDirty = 0;
 volatile LONG g_supremeVoteDirty = 0;
+volatile LONG g_crossJiudingRewardDirty = 0;
 HWND g_settingsHwnd = nullptr;
 HWND g_parentHwnd = nullptr;
 HWND g_checkboxHwnd = nullptr;
@@ -4377,6 +4692,7 @@ HWND g_crossLeagueGroupHwnd = nullptr;
 HWND g_crossLeagueSignupCheckboxHwnd = nullptr;
 HWND g_crossArenaSignupCheckboxHwnd = nullptr;
 HWND g_supremeVoteCheckboxHwnd = nullptr;
+HWND g_crossJiudingRewardCheckboxHwnd = nullptr;
 HWND g_crossLeagueParentHwnd = nullptr;
 HWND g_weeklyHwnd = nullptr;
 HWND g_dailyHwnd = nullptr;
@@ -9738,6 +10054,7 @@ bool BuildMainCode(uintptr_t base, CodeBuffer& code)
         AppendRel32Instruction(code, 0xE8, reinterpret_cast<uintptr_t>(&ZhaoXianNaKe::Tick)) &&
         AppendRel32Instruction(code, 0xE8, reinterpret_cast<uintptr_t>(&ActivityLogin::Tick)) &&
         AppendRel32Instruction(code, 0xE8, reinterpret_cast<uintptr_t>(&TeamBattleReward::Tick)) &&
+        AppendRel32Instruction(code, 0xE8, reinterpret_cast<uintptr_t>(&CrossJiudingReward::Tick)) &&
         AppendRel32Instruction(code, 0xE8, reinterpret_cast<uintptr_t>(&DianFengZhuLu::Tick)) &&
         AppendRel32Instruction(code, 0xE8, reinterpret_cast<uintptr_t>(&HuanJing::Tick)) &&
         AppendRel32Instruction(code, 0xE8, reinterpret_cast<uintptr_t>(&CrossLeagueSignup::Tick)) &&
@@ -12710,6 +13027,28 @@ bool PersistTeamBattleRewardSwitch(LONG value)
     return true;
 }
 
+bool PersistCrossJiudingRewardSwitch(LONG value)
+{
+    const wchar_t* path = nullptr;
+    if (!TryGetConfigPath(&path)) {
+        return false;
+    }
+    __try {
+        if (!WritePrivateProfileStringW(
+                kBattleTokenConfigSection,
+                kCrossJiudingRewardConfigKey,
+                value != 0 ? L"1" : L"0",
+                path)) {
+            return false;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    InterlockedExchange(&g_crossJiudingRewardKeyReady, 1);
+    InterlockedExchange(&g_crossJiudingRewardDirty, 0);
+    return true;
+}
+
 bool PersistDianFengZhuLuSwitch(LONG value)
 {
     const wchar_t* path = nullptr;
@@ -12914,6 +13253,43 @@ bool LoadTeamBattleRewardSwitch()
         InterlockedExchange(&g_teamBattleRewardSwitch, enabled);
         TeamBattleReward::OnEnabledChanged(enabled);
         InterlockedExchange(&g_teamBattleRewardKeyReady, 1);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool LoadCrossJiudingRewardSwitch()
+{
+    const wchar_t* path = nullptr;
+    if (!TryGetConfigPath(&path)) {
+        return false;
+    }
+    __try {
+        wchar_t value[16]{};
+        const wchar_t missingMarker[] = { 0xFFFF, 0x0000 };
+        const DWORD length = GetPrivateProfileStringW(
+            kBattleTokenConfigSection,
+            kCrossJiudingRewardConfigKey,
+            missingMarker,
+            value,
+            _countof(value),
+            path);
+        const bool missing = length == 0 ||
+            (length == 1 && value[0] == missingMarker[0] && value[1] == L'\0');
+        if (missing) {
+            InterlockedExchange(&g_crossJiudingRewardSwitch, 0);
+            CrossJiudingReward::OnEnabledChanged(0);
+            return PersistCrossJiudingRewardSwitch(0);
+        }
+        const LONG enabled = GetPrivateProfileIntW(
+            kBattleTokenConfigSection,
+            kCrossJiudingRewardConfigKey,
+            0,
+            path) != 0 ? 1 : 0;
+        InterlockedExchange(&g_crossJiudingRewardSwitch, enabled);
+        CrossJiudingReward::OnEnabledChanged(enabled);
+        InterlockedExchange(&g_crossJiudingRewardKeyReady, 1);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -13215,6 +13591,19 @@ void SyncTeamBattleRewardSwitch()
     PersistTeamBattleRewardSwitch(value);
 }
 
+void SyncCrossJiudingRewardSwitch()
+{
+    if (!g_crossJiudingRewardCheckboxHwnd || !IsWindow(g_crossJiudingRewardCheckboxHwnd)) {
+        return;
+    }
+    const LONG value =
+        SendMessageW(g_crossJiudingRewardCheckboxHwnd, BM_GETCHECK, 0, 0) != 0 ? 1 : 0;
+    InterlockedExchange(&g_crossJiudingRewardSwitch, value);
+    CrossJiudingReward::OnEnabledChanged(value);
+    InterlockedExchange(&g_crossJiudingRewardDirty, 1);
+    PersistCrossJiudingRewardSwitch(value);
+}
+
 void SyncDianFengZhuLuSwitch()
 {
     if (!g_dianFengZhuLuCheckboxHwnd || !IsWindow(g_dianFengZhuLuCheckboxHwnd)) return;
@@ -13333,6 +13722,20 @@ void RefreshPersistentSwitches()
         }
     }
 
+    if (g_crossJiudingRewardKeyReady == 0) {
+        const bool ready = g_crossJiudingRewardDirty != 0
+            ? PersistCrossJiudingRewardSwitch(g_crossJiudingRewardSwitch)
+            : LoadCrossJiudingRewardSwitch();
+        if (ready && g_crossJiudingRewardCheckboxHwnd &&
+            IsWindow(g_crossJiudingRewardCheckboxHwnd)) {
+            SendMessageW(
+                g_crossJiudingRewardCheckboxHwnd,
+                BM_SETCHECK,
+                g_crossJiudingRewardSwitch != 0 ? BST_CHECKED : BST_UNCHECKED,
+                0);
+        }
+    }
+
     if (g_dianFengZhuLuKeyReady == 0) {
         bool ready = g_dianFengZhuLuDirty != 0
             ? PersistDianFengZhuLuSwitch(g_dianFengZhuLuSwitch)
@@ -13402,6 +13805,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
         PersistBattleTokenSwitch(g_battleTokenSwitch);
         PersistZhaoXianNaKeSwitch(g_zhaoXianNaKeSwitch);
         PersistTeamBattleRewardSwitch(g_teamBattleRewardSwitch);
+        PersistCrossJiudingRewardSwitch(g_crossJiudingRewardSwitch);
         PersistDianFengZhuLuSwitch(g_dianFengZhuLuSwitch);
         PersistHuanJingSwitch(g_huanJingSwitch);
         PersistCrossLeagueSignupSwitch(g_crossLeagueSignupSwitch);
@@ -13437,6 +13841,11 @@ LRESULT CALLBACK CrossLeagueParentWndProc(
         LOWORD(wParam) == kSupremeVoteCheckboxId &&
         HIWORD(wParam) == BN_CLICKED) {
         SyncSupremeVoteSwitch();
+    }
+    if (message == WM_COMMAND &&
+        LOWORD(wParam) == kCrossJiudingRewardCheckboxId &&
+        HIWORD(wParam) == BN_CLICKED) {
+        SyncCrossJiudingRewardSwitch();
     }
 
     return g_crossLeagueOldProc
@@ -13499,6 +13908,12 @@ LRESULT CALLBACK ParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
         return g_oldProc ? CallWindowProcW(g_oldProc, hwnd, message, wParam, lParam)
                          : DefWindowProcW(hwnd, message, wParam, lParam);
     }
+    if (message == WM_COMMAND && LOWORD(wParam) == kCrossJiudingRewardCheckboxId &&
+        HIWORD(wParam) == BN_CLICKED) {
+        SyncCrossJiudingRewardSwitch();
+        return g_oldProc ? CallWindowProcW(g_oldProc, hwnd, message, wParam, lParam)
+                         : DefWindowProcW(hwnd, message, wParam, lParam);
+    }
     if (message == WM_COMMAND && CountryDonate::HandleUiCommand(wParam)) {
         return g_oldProc ? CallWindowProcW(g_oldProc, hwnd, message, wParam, lParam)
                          : DefWindowProcW(hwnd, message, wParam, lParam);
@@ -13520,6 +13935,7 @@ LRESULT CALLBACK ParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
             LoadBattleTokenSwitch();
             LoadZhaoXianNaKeSwitch();
             LoadTeamBattleRewardSwitch();
+            LoadCrossJiudingRewardSwitch();
             LoadDianFengZhuLuSwitch();
             LoadHuanJingSwitch();
             LoadCrossLeagueSignupSwitch();
@@ -13688,6 +14104,24 @@ LRESULT CALLBACK ParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
                     nullptr,
                     nullptr);
             }
+            if (g_crossLeagueParentHwnd && !g_crossJiudingRewardCheckboxHwnd) {
+                const int contentWidth = g_crossLeagueGroupW - 32;
+                const int halfWidth = (contentWidth - 8) / 2;
+                g_crossJiudingRewardCheckboxHwnd = CreateWindowExW(
+                    0,
+                    L"Button",
+                    kCrossJiudingRewardCheckboxText,
+                    0x50018003,
+                    g_crossLeagueGroupX + 16 + halfWidth + 8,
+                    g_crossLeagueGroupY + 28 + g_h,
+                    contentWidth - halfWidth - 8,
+                    g_h,
+                    g_crossLeagueParentHwnd,
+                    reinterpret_cast<HMENU>(
+                        static_cast<UINT_PTR>(kCrossJiudingRewardCheckboxId)),
+                    nullptr,
+                    nullptr);
+            }
             CountryTransport::EnsureCheckbox(g_parentHwnd, g_x - g_w - 6, g_y, g_w, g_h);
             SecretTreasure::EnsureCheckbox(
                 g_parentHwnd,
@@ -13741,6 +14175,10 @@ LRESULT CALLBACK ParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
                     }
                     if (g_supremeVoteCheckboxHwnd) {
                         SendMessageW(g_supremeVoteCheckboxHwnd, WM_SETFONT,
+                            reinterpret_cast<WPARAM>(font), TRUE);
+                    }
+                    if (g_crossJiudingRewardCheckboxHwnd) {
+                        SendMessageW(g_crossJiudingRewardCheckboxHwnd, WM_SETFONT,
                             reinterpret_cast<WPARAM>(font), TRUE);
                     }
                     CountryTransport::SetCheckboxFont(font);
@@ -13810,6 +14248,14 @@ LRESULT CALLBACK ParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
                         0);
                     ShowWindow(g_supremeVoteCheckboxHwnd, SW_SHOW);
                 }
+                if (g_crossJiudingRewardCheckboxHwnd) {
+                    SendMessageW(
+                        g_crossJiudingRewardCheckboxHwnd,
+                        BM_SETCHECK,
+                        g_crossJiudingRewardSwitch != 0 ? BST_CHECKED : BST_UNCHECKED,
+                        0);
+                    ShowWindow(g_crossJiudingRewardCheckboxHwnd, SW_SHOW);
+                }
                 CountryTransport::ShowCheckbox();
                 SecretTreasure::ShowCheckbox();
                 AutoOpenBox::ShowCheckbox();
@@ -13827,6 +14273,7 @@ LRESULT CALLBACK ParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
             PersistBattleTokenSwitch(g_battleTokenSwitch);
             PersistZhaoXianNaKeSwitch(g_zhaoXianNaKeSwitch);
             PersistTeamBattleRewardSwitch(g_teamBattleRewardSwitch);
+            PersistCrossJiudingRewardSwitch(g_crossJiudingRewardSwitch);
             PersistDianFengZhuLuSwitch(g_dianFengZhuLuSwitch);
             PersistHuanJingSwitch(g_huanJingSwitch);
             PersistCrossLeagueSignupSwitch(g_crossLeagueSignupSwitch);
@@ -13864,6 +14311,9 @@ LRESULT CALLBACK ParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
             if (g_supremeVoteCheckboxHwnd && IsWindow(g_supremeVoteCheckboxHwnd)) {
                 DestroyWindow(g_supremeVoteCheckboxHwnd);
             }
+            if (g_crossJiudingRewardCheckboxHwnd && IsWindow(g_crossJiudingRewardCheckboxHwnd)) {
+                DestroyWindow(g_crossJiudingRewardCheckboxHwnd);
+            }
             if (g_crossLeagueGroupHwnd && IsWindow(g_crossLeagueGroupHwnd)) {
                 DestroyWindow(g_crossLeagueGroupHwnd);
             }
@@ -13880,6 +14330,7 @@ LRESULT CALLBACK ParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
             g_crossLeagueSignupCheckboxHwnd = nullptr;
             g_crossArenaSignupCheckboxHwnd = nullptr;
             g_supremeVoteCheckboxHwnd = nullptr;
+            g_crossJiudingRewardCheckboxHwnd = nullptr;
             g_crossLeagueGroupHwnd = nullptr;
             if (g_crossLeagueOldProc &&
                 g_crossLeagueParentHwnd &&
@@ -14092,6 +14543,9 @@ DWORD WINAPI SetupThread(LPVOID)
     for (;;) {
         if (g_teamBattleRewardKeyReady == 0) {
             LoadTeamBattleRewardSwitch();
+        }
+        if (g_crossJiudingRewardKeyReady == 0) {
+            LoadCrossJiudingRewardSwitch();
         }
         if (g_dianFengZhuLuKeyReady == 0) {
             LoadDianFengZhuLuSwitch();
@@ -18979,6 +19433,7 @@ void TickImpl()
         ResetState();
         return;
     }
+
     const DWORD now = GetGameTick();
     if (now - static_cast<DWORD>(g_lastSendTick) < kSendGapMs) {
         return;
@@ -20406,7 +20861,6 @@ __declspec(noinline) void __stdcall Tick()
         ResetState();
         return;
     }
-
     const DWORD now = GetGameTick();
     if (g_waitBattleResult == 1) {
         if (now - static_cast<DWORD>(g_waitTick) >= kBattleResultTimeoutMs) {
@@ -20687,6 +21141,7 @@ __declspec(noinline) void __stdcall DispatchHook(uint32_t opcode, const BYTE* pa
     ZhaoXianNaKe::HandleRecvPacket(opcode, payload, payloadLength);
     ActivityLogin::HandleRecvPacket(opcode, payload, payloadLength);
     TeamBattleReward::HandleRecvPacket(opcode, payload, payloadLength);
+    CrossJiudingReward::HandleRecvPacket(opcode, payload, payloadLength);
     DianFengZhuLu::HandleRecvPacket(opcode, payload, payloadLength);
     HuanJing::HandleRecvPacket(opcode, payload, payloadLength);
     CrossLeagueSignup::HandleRecvPacket(opcode, payload, payloadLength);
