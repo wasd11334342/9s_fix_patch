@@ -13,6 +13,7 @@
 
 #include "native_optimization.h"
 #include "launcher_gate.h"
+#include "vmp_markers.h"
 
 void AutoOpenRecvDispatch(uint32_t opcode);
 
@@ -11775,19 +11776,20 @@ bool BuildSendCode(uintptr_t, CodeBuffer& code)
         AppendByte(code, 0xC3);
 }
 
-bool BuildBribeGateCode(uintptr_t base, CodeBuffer& code)
+__declspec(noinline) bool BuildBribeGateCode(uintptr_t base, CodeBuffer& code)
 {
+    VMP_VIRT("Bribe.BuildGateCode");
     const BYTE expectedCall[] = { 0xE8, 0x82, 0x42, 0x00, 0x00 };
-    if (std::memcmp(reinterpret_cast<const void*>(base + 0x353B9),
+    const bool built =
+        std::memcmp(reinterpret_cast<const void*>(base + 0x353B9),
             expectedCall,
-            sizeof(expectedCall)) != 0) {
-        return false;
-    }
-
-    return AppendPushad(code) &&
+            sizeof(expectedCall)) == 0 &&
+        AppendPushad(code) &&
         AppendRel32Instruction(code, 0xE8, reinterpret_cast<uintptr_t>(&RunNativeBribeIfAllowed)) &&
         AppendPopad(code) &&
         AppendRel32Instruction(code, 0xE9, base + 0x353BE);
+    VMP_END();
+    return built;
 }
 
 }
@@ -21502,11 +21504,13 @@ void Start()
 
 DWORD WINAPI MainThread(LPVOID)
 {
-    if (!LauncherGate::ValidateAndStart())
-    {
+    VMP_ULTRA("Main.Gate");
+    const bool gateAccepted = LauncherGate::ValidateAndStart();
+    if (!gateAccepted)
         LauncherGate::TerminateSelf();
+    VMP_END();
+    if (!gateAccepted)
         return 1;
-    }
 
     HMODULE mainModule = GetModuleHandleA(nullptr);
     uintptr_t base = reinterpret_cast<uintptr_t>(mainModule);

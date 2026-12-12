@@ -1,6 +1,9 @@
 #include "launcher_gate.h"
+#include "vmp_markers.h"
 
 #include <windows.h>
+#include <mbedtls/md.h>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -9,20 +12,25 @@
 namespace
 {
 constexpr uint32_t kGateMagic = 0x39534C47u; // "GLS9"
-constexpr uint32_t kGateVersion = 1;
+// v2：狀態尾端加上 HMAC-SHA256，必須搭配同樣是 v2 的啟動器。
+constexpr uint32_t kGateVersion = 2;
 constexpr uint32_t kMaxPids = 256;
 constexpr DWORD kStartupWaitMs = 5000;
 constexpr DWORD kHeartbeatTimeoutMs = 5000;
 constexpr DWORD kWatchdogIntervalMs = 1000;
 constexpr int kMaxConsecutiveFailures = 2;
-constexpr wchar_t kMappingName[] = L"Local\\9sLauncherGate_v1";
-constexpr wchar_t kMutexName[] = L"Local\\9sLauncherGateMutex_v1";
+constexpr wchar_t kMappingName[] = L"Local\\9sLauncherGate_v2";
+constexpr wchar_t kMutexName[] = L"Local\\9sLauncherGateMutex_v2";
 constexpr wchar_t kLauncherTitle[] = L"9s啟動器";
 constexpr wchar_t kTestLauncherTitle[] = L"9s啟動器（測試）";
-constexpr wchar_t kPermissionMappingName[] = L"Local\\9sLauncherPermission_v1";
-constexpr wchar_t kPermissionMutexName[] = L"Local\\9sLauncherPermissionMutex_v1";
+constexpr wchar_t kPermissionMappingName[] = L"Local\\9sLauncherPermission_v2";
+constexpr wchar_t kPermissionMutexName[] = L"Local\\9sLauncherPermissionMutex_v2";
 constexpr uint32_t kPermissionMagic = 0x39535052u; // "PRS9"
-constexpr uint32_t kPermissionVersion = 1;
+constexpr uint32_t kPermissionVersion = 2;
+constexpr size_t kMacSize = 32;
+// HMAC 輸入前綴，讓 Gate 與 Permission 的 MAC 不能互換使用。
+constexpr unsigned char kGateMacLabel[] = {'9', 's', 'G', 'a', 't', 'e', '2'};
+constexpr unsigned char kPermissionMacLabel[] = {'9', 's', 'P', 'e', 'r', 'm', '2'};
 
 #pragma pack(push, 8)
 struct GateState
@@ -34,10 +42,12 @@ struct GateState
     uint64_t token;
     uint64_t heartbeat;
     uint32_t pids[kMaxPids];
+    unsigned char mac[kMacSize];
 };
 #pragma pack(pop)
 
-static_assert(sizeof(GateState) == 1056, "GateState layout must match 9s launcher");
+static_assert(sizeof(GateState) == 1088, "GateState layout must match 9s launcher");
+static_assert(offsetof(GateState, mac) == 1056, "GateState MAC offset must match 9s launcher");
 
 #pragma pack(push, 8)
 struct PermissionState
@@ -47,10 +57,87 @@ struct PermissionState
     uint32_t launcherPid;
     uint32_t permission;
     uint64_t token;
+    unsigned char mac[kMacSize];
 };
 #pragma pack(pop)
 
-static_assert(sizeof(PermissionState) == 24, "PermissionState layout must match 9s launcher");
+static_assert(sizeof(PermissionState) == 56, "PermissionState layout must match 9s launcher");
+static_assert(offsetof(PermissionState, mac) == 24, "PermissionState MAC offset must match 9s launcher");
+
+// 與啟動器 GateMac.cs 共用的金鑰，拆成兩半 XOR 存放，只在虛擬化區段內組合。
+// 兩邊必須同步修改。
+constexpr unsigned char kKeyPartA[kMacSize] = {
+    0xC5, 0x86, 0x98, 0x5E, 0xF1, 0xE7, 0x11, 0x7A, 0xEB, 0xAA, 0xA4, 0x6F, 0x49, 0x26, 0xB2, 0xF0,
+    0xAF, 0xEA, 0x9A, 0xFA, 0x72, 0x40, 0xB1, 0xAA, 0xA4, 0xD5, 0x56, 0x7B, 0x53, 0x94, 0xBF, 0xC2};
+constexpr unsigned char kKeyPartB[kMacSize] = {
+    0xE4, 0x5C, 0x76, 0xFC, 0x30, 0xAA, 0xF5, 0xA2, 0x96, 0xD5, 0x2E, 0xFF, 0xCF, 0x8E, 0xA3, 0x90,
+    0x21, 0x5D, 0x59, 0x33, 0xC9, 0xD0, 0xE4, 0xA5, 0x75, 0x75, 0x91, 0x55, 0x29, 0x63, 0x7B, 0x04};
+
+__declspec(noinline) bool ComputeMac(
+    const unsigned char* label,
+    size_t labelLength,
+    const void* data,
+    size_t dataLength,
+    unsigned char output[kMacSize])
+{
+    VMP_ULTRA("Gate.ComputeMac");
+    volatile unsigned char key[kMacSize];
+    for (size_t i = 0; i < kMacSize; ++i)
+        key[i] = static_cast<unsigned char>(kKeyPartA[i] ^ kKeyPartB[i]);
+
+    bool ok = false;
+    const mbedtls_md_info_t* info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    mbedtls_md_context_t context;
+    mbedtls_md_init(&context);
+    if (info &&
+        mbedtls_md_setup(&context, info, 1) == 0 &&
+        mbedtls_md_hmac_starts(&context, const_cast<const unsigned char*>(key), kMacSize) == 0 &&
+        mbedtls_md_hmac_update(&context, label, labelLength) == 0 &&
+        mbedtls_md_hmac_update(&context, static_cast<const unsigned char*>(data), dataLength) == 0 &&
+        mbedtls_md_hmac_finish(&context, output) == 0)
+    {
+        ok = true;
+    }
+    mbedtls_md_free(&context);
+    for (size_t i = 0; i < kMacSize; ++i)
+        key[i] = 0;
+    VMP_END();
+    return ok;
+}
+
+__declspec(noinline) bool MacMatches(
+    const unsigned char* label,
+    size_t labelLength,
+    const void* data,
+    size_t dataLength,
+    const unsigned char expected[kMacSize])
+{
+    VMP_ULTRA("Gate.MacMatches");
+    unsigned char actual[kMacSize]{};
+    bool ok = ComputeMac(label, labelLength, data, dataLength, actual);
+    unsigned char diff = 0;
+    for (size_t i = 0; i < kMacSize; ++i)
+        diff |= static_cast<unsigned char>(actual[i] ^ expected[i]);
+    ok = ok && diff == 0;
+    VMP_END();
+    return ok;
+}
+
+bool GateMacValid(const GateState& state)
+{
+    return MacMatches(
+        kGateMacLabel, sizeof(kGateMacLabel), &state, offsetof(GateState, mac), state.mac);
+}
+
+bool PermissionMacValid(const PermissionState& state)
+{
+    return MacMatches(
+        kPermissionMacLabel,
+        sizeof(kPermissionMacLabel),
+        &state,
+        offsetof(PermissionState, mac),
+        state.mac);
+}
 
 HANDLE g_mapping = nullptr;
 void* g_view = nullptr;
@@ -114,33 +201,41 @@ bool ProcessAlive(DWORD pid)
     return alive;
 }
 
-bool WindowBelongsToLauncher(HWND hwnd, const GateState& state)
+__declspec(noinline) bool WindowBelongsToLauncher(HWND hwnd, const GateState& state)
 {
-    if (!hwnd || !IsWindow(hwnd))
-        return false;
+    VMP_VIRT("Gate.WindowBelongsToLauncher");
+    bool ok = false;
+    if (hwnd && IsWindow(hwnd))
+    {
+        DWORD ownerPid = 0;
+        GetWindowThreadProcessId(hwnd, &ownerPid);
 
-    DWORD ownerPid = 0;
-    GetWindowThreadProcessId(hwnd, &ownerPid);
-
-    wchar_t title[128]{};
-    GetWindowTextW(hwnd, title, static_cast<int>(sizeof(title) / sizeof(title[0])));
-    if (ownerPid == state.launcherPid)
-        return _wcsicmp(title, kLauncherTitle) == 0;
-
-    // 測試啟動器會把自己登記在 Gate PID 清單，Online 才能把 MSG_KEEPLIVE
-    // 回給測試啟動器，而不是只回到正式啟動器。
-    return HasPid(state, ownerPid) && _wcsicmp(title, kTestLauncherTitle) == 0;
+        wchar_t title[128]{};
+        GetWindowTextW(hwnd, title, static_cast<int>(sizeof(title) / sizeof(title[0])));
+        if (ownerPid == state.launcherPid)
+        {
+            ok = _wcsicmp(title, VMP_STR_W(kLauncherTitle)) == 0;
+        }
+        else
+        {
+            // 測試啟動器會把自己登記在 Gate PID 清單，Online 才能把 MSG_KEEPLIVE
+            // 回給測試啟動器，而不是只回到正式啟動器。
+            ok = HasPid(state, ownerPid) && _wcsicmp(title, VMP_STR_W(kTestLauncherTitle)) == 0;
+        }
+    }
+    VMP_END();
+    return ok;
 }
 
-HWND LauncherHwndFromCommandLine()
+__declspec(noinline) HWND LauncherHwndFromCommandLine()
 {
+    VMP_VIRT("Gate.LauncherHwndFromCommandLine");
+    HWND result = nullptr;
     const wchar_t* commandLine = GetCommandLineW();
-    if (!commandLine)
-        return nullptr;
 
     // 路徑可能含空白且未加引號；從第一個 .EXE 後面找 argv[1]（啟動器 HWND）。
     const wchar_t* cursor = nullptr;
-    for (const wchar_t* p = commandLine; *p; ++p)
+    for (const wchar_t* p = commandLine; p && *p; ++p)
     {
         if (p[0] == L'.' &&
             (p[1] == L'e' || p[1] == L'E') &&
@@ -151,41 +246,42 @@ HWND LauncherHwndFromCommandLine()
             break;
         }
     }
-    if (!cursor)
-        return nullptr;
 
-    while (*cursor == L' ' || *cursor == L'\t' || *cursor == L'"')
-        ++cursor;
-
-    uintptr_t value = 0;
-    bool hasDigit = false;
-    while (*cursor >= L'0' && *cursor <= L'9')
+    if (cursor)
     {
-        value = value * 10 + static_cast<uintptr_t>(*cursor - L'0');
-        hasDigit = true;
-        ++cursor;
-    }
-    if (!hasDigit || value == 0)
-        return nullptr;
+        while (*cursor == L' ' || *cursor == L'\t' || *cursor == L'"')
+            ++cursor;
 
-    return reinterpret_cast<HWND>(value);
+        uintptr_t value = 0;
+        bool hasDigit = false;
+        while (*cursor >= L'0' && *cursor <= L'9')
+        {
+            value = value * 10 + static_cast<uintptr_t>(*cursor - L'0');
+            hasDigit = true;
+            ++cursor;
+        }
+        if (hasDigit && value != 0)
+            result = reinterpret_cast<HWND>(value);
+    }
+    VMP_END();
+    return result;
 }
 
-bool ValidateState(const GateState& state, DWORD selfPid)
+__declspec(noinline) bool ValidateState(const GateState& state, DWORD selfPid)
 {
-    if (state.magic != kGateMagic || state.version != kGateVersion)
-        return false;
-    if (state.launcherPid == 0 || state.token == 0)
-        return false;
-    if (!HeartbeatFresh(state.heartbeat))
-        return false;
-    if (!HasPid(state, selfPid))
-        return false;
-    if (!ProcessAlive(state.launcherPid))
-        return false;
-    if (!WindowBelongsToLauncher(g_launcherHwnd, state))
-        return false;
-    return true;
+    VMP_ULTRA("Gate.ValidateState");
+    const bool ok =
+        state.magic == kGateMagic &&
+        state.version == kGateVersion &&
+        state.launcherPid != 0 &&
+        state.token != 0 &&
+        GateMacValid(state) &&
+        HeartbeatFresh(state.heartbeat) &&
+        HasPid(state, selfPid) &&
+        ProcessAlive(state.launcherPid) &&
+        WindowBelongsToLauncher(g_launcherHwnd, state);
+    VMP_END();
+    return ok;
 }
 
 bool ReadPermissionState(PermissionState& state)
@@ -206,18 +302,20 @@ bool ReadPermissionState(PermissionState& state)
     return true;
 }
 
-uint32_t ReadRushPermission()
+__declspec(noinline) uint32_t ReadRushPermission()
 {
+    VMP_ULTRA("Gate.ReadRushPermission");
     PermissionState state{};
-    if (!ReadPermissionState(state) ||
-        state.magic != kPermissionMagic ||
-        state.version != kPermissionVersion ||
-        state.token != g_token ||
-        state.launcherPid != g_launcherPid)
-    {
-        return 1;
-    }
-    return state.permission == 2 ? 2 : 1;
+    const bool valid =
+        ReadPermissionState(state) &&
+        state.magic == kPermissionMagic &&
+        state.version == kPermissionVersion &&
+        state.token == g_token &&
+        state.launcherPid == g_launcherPid &&
+        PermissionMacValid(state);
+    const uint32_t permission = valid && state.permission == 2 ? 2u : 1u;
+    VMP_END();
+    return permission;
 }
 
 void RefreshRushPermission()
@@ -261,10 +359,12 @@ void CloseGateHandles()
 
 DWORD WINAPI WatchdogThread(LPVOID)
 {
+    VMP_VIRT("Gate.WatchdogThread");
     const DWORD selfPid = GetCurrentProcessId();
     int failures = 0;
+    bool terminate = false;
 
-    while (InterlockedCompareExchange(&g_watchdogStop, 0, 0) == 0)
+    while (!terminate && InterlockedCompareExchange(&g_watchdogStop, 0, 0) == 0)
     {
         Sleep(kWatchdogIntervalMs);
 
@@ -279,94 +379,94 @@ DWORD WINAPI WatchdogThread(LPVOID)
         {
             failures = 0;
             RefreshRushPermission();
-            continue;
         }
-
-        if (++failures >= kMaxConsecutiveFailures)
+        else if (++failures >= kMaxConsecutiveFailures)
         {
-            LauncherGate::TerminateSelf();
-            return 0;
+            terminate = true;
         }
     }
+    VMP_END();
+
+    if (terminate)
+        LauncherGate::TerminateSelf();
     return 0;
 }
 }
 
 namespace LauncherGate
 {
-bool ValidateAndStart()
+__declspec(noinline) bool ValidateAndStart()
 {
-    g_mapping = OpenFileMappingW(FILE_MAP_READ, FALSE, kMappingName);
-    if (!g_mapping)
-        return false;
-
-    g_view = MapViewOfFile(g_mapping, FILE_MAP_READ, 0, 0, sizeof(GateState));
-    if (!g_view)
-    {
-        CloseGateHandles();
-        return false;
-    }
-
-    g_mutex = OpenMutexW(MUTEX_MODIFY_STATE | SYNCHRONIZE, FALSE, kMutexName);
-    g_launcherHwnd = LauncherHwndFromCommandLine();
-    if (!g_launcherHwnd)
-    {
-        CloseGateHandles();
-        return false;
-    }
-
-    const DWORD selfPid = GetCurrentProcessId();
-    const ULONGLONG deadline = GetTickCount64() + kStartupWaitMs;
-    GateState state{};
+    VMP_ULTRA("Gate.ValidateAndStart");
     bool accepted = false;
+    GateState state{};
 
-    for (;;)
+    g_mapping = OpenFileMappingW(FILE_MAP_READ, FALSE, VMP_STR_W(kMappingName));
+    if (g_mapping)
+        g_view = MapViewOfFile(g_mapping, FILE_MAP_READ, 0, 0, sizeof(GateState));
+
+    if (g_view)
     {
-        if (ReadState(state) && ValidateState(state, selfPid))
+        g_mutex = OpenMutexW(MUTEX_MODIFY_STATE | SYNCHRONIZE, FALSE, VMP_STR_W(kMutexName));
+        g_launcherHwnd = LauncherHwndFromCommandLine();
+    }
+
+    if (g_launcherHwnd)
+    {
+        const DWORD selfPid = GetCurrentProcessId();
+        const ULONGLONG deadline = GetTickCount64() + kStartupWaitMs;
+        for (;;)
         {
-            accepted = true;
-            break;
+            if (ReadState(state) && ValidateState(state, selfPid))
+            {
+                accepted = true;
+                break;
+            }
+            if (GetTickCount64() >= deadline)
+                break;
+            Sleep(50);
         }
-        if (GetTickCount64() >= deadline)
-            break;
-        Sleep(50);
+    }
+
+    if (accepted)
+    {
+        g_token = state.token;
+        g_launcherPid = state.launcherPid;
+
+        g_permissionMapping =
+            OpenFileMappingW(FILE_MAP_READ, FALSE, VMP_STR_W(kPermissionMappingName));
+        if (g_permissionMapping)
+        {
+            g_permissionView = MapViewOfFile(
+                g_permissionMapping,
+                FILE_MAP_READ,
+                0,
+                0,
+                sizeof(PermissionState));
+            g_permissionMutex =
+                OpenMutexW(SYNCHRONIZE, FALSE, VMP_STR_W(kPermissionMutexName));
+        }
+        RefreshRushPermission();
+
+        HANDLE watchdog = CreateThread(nullptr, 0, WatchdogThread, nullptr, 0, nullptr);
+        if (watchdog)
+            CloseHandle(watchdog);
+        else
+            accepted = false;
     }
 
     if (!accepted)
-    {
         CloseGateHandles();
-        return false;
-    }
-
-    g_token = state.token;
-    g_launcherPid = state.launcherPid;
-
-    g_permissionMapping = OpenFileMappingW(FILE_MAP_READ, FALSE, kPermissionMappingName);
-    if (g_permissionMapping)
-    {
-        g_permissionView = MapViewOfFile(
-            g_permissionMapping,
-            FILE_MAP_READ,
-            0,
-            0,
-            sizeof(PermissionState));
-        g_permissionMutex = OpenMutexW(SYNCHRONIZE, FALSE, kPermissionMutexName);
-    }
-    RefreshRushPermission();
-
-    HANDLE watchdog = CreateThread(nullptr, 0, WatchdogThread, nullptr, 0, nullptr);
-    if (!watchdog)
-    {
-        CloseGateHandles();
-        return false;
-    }
-    CloseHandle(watchdog);
-    return true;
+    VMP_END();
+    return accepted;
 }
 
-uint32_t GetRushPermission()
+__declspec(noinline) uint32_t GetRushPermission()
 {
-    return g_rushPermission == 2 ? 2 : 1;
+    VMP_MUTATE("Gate.GetRushPermission");
+    const uint32_t permission = g_rushPermission == 2 ? 2u : 1u;
+    VMP_END();
+    return permission;
 }
 
 void TerminateSelf()
