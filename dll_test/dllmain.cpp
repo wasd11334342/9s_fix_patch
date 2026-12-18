@@ -9877,6 +9877,7 @@ void SendCurrentPhase()
 
 void DashTickImpl()
 {
+    StateFix();
     InterlockedExchange(&g_action, 0);
     if (!RushPermissionAllowed()) {
         InterlockedExchange(&g_lureSwitch, 0);
@@ -9887,7 +9888,6 @@ void DashTickImpl()
         return;
     }
 
-    StateFix();
     if (ReadGameU32(g_mainBase + 0x230284) == 0) {
         InterlockedExchange(&g_showFlag, 0);
         ResetDashState();
