@@ -8945,6 +8945,7 @@ constexpr uint32_t kScanAfterActionMs = 5000;
 constexpr uint32_t kWashInfoFreshMs = 120000;
 constexpr uint32_t kFailureCooldownMs = 30000;
 constexpr uint32_t kWashInfoIntervalMs = 60000;
+constexpr uint32_t kBag1FreshMs = 30000;
 constexpr size_t kMaxHeroes = 40;
 constexpr size_t kRequestsPerTick = kMaxHeroes + 1;
 constexpr uint32_t kStatusCannotWash = 1;
@@ -9087,6 +9088,7 @@ volatile LONG g_uiSwitch = 0;
 volatile LONG g_uiSwitchKeyReady = 0;
 volatile LONG g_uiSwitchDirty = 0;
 volatile LONG g_enabled = 0;
+volatile LONG g_bag1CompleteTick = 0;
 HWND g_checkboxHwnd = nullptr;
 void RefreshPersistentSwitch();
 HWND g_launcherHwnd = nullptr;
@@ -9117,6 +9119,7 @@ void PauseBackgroundTracking()
     InterlockedExchange(&g_lastWashInfoResponseTick, 0);
     InterlockedExchange(&g_lastWashInfoRequestTick, 0);
     InterlockedExchange(&g_cooldownUntil, 0);
+    InterlockedExchange(&g_bag1CompleteTick, 0);
     g_requestCursor = 0;
     g_bag1Requested = false;
     g_rosterHash = 0;
@@ -9316,6 +9319,13 @@ void HandleBagUpdateV2(const BYTE* payload, uint32_t payloadLength)
         if ((snapshot->pagesSeenMask & (1u << bit)) != 0) ++seen;
     }
     snapshot->complete = seen == maxPage;
+    if (snapshot == &g_bag1) {
+        InterlockedExchange(
+            &g_bag1CompleteTick,
+            snapshot->complete
+                ? static_cast<LONG>(GetGameTick())
+                : 0);
+    }
     ReleaseSRWLockExclusive(&g_snapshotLock);
 }
 
@@ -9354,6 +9364,13 @@ void HandleLegacyBagUpdate(const BYTE* payload, uint32_t payloadLength)
         snapshot->maxPage = 1;
         snapshot->pagesSeenMask = 1;
         snapshot->complete = ParseItems(reader, bagId, itemCount, *snapshot);
+        if (snapshot == &g_bag1) {
+            InterlockedExchange(
+                &g_bag1CompleteTick,
+                snapshot->complete
+                    ? static_cast<LONG>(GetGameTick())
+                    : 0);
+        }
     }
     ReleaseSRWLockExclusive(&g_snapshotLock);
 }
@@ -9522,12 +9539,6 @@ void HandleRecvPacket(uint32_t opcode, const BYTE* payload, uint32_t payloadLeng
     if (InterlockedCompareExchange(&g_trackingPaused, 0, 0) != 0) {
         return;
     }
-    if (InterlockedCompareExchange(&g_enabled, 0, 0) == 0 &&
-        InterlockedCompareExchange(&g_pendingPhase, 0, 0) == kPendingIdle &&
-        g_mainBase &&
-        ReadGameU16(g_mainBase + 0x230438) == 0) {
-        return;
-    }
     switch (opcode & 0xFFFF) {
         case kBagUpdateV2Opcode:
             HandleBagUpdateV2(payload, payloadLength);
@@ -9646,6 +9657,7 @@ bool CopyRoster(RosterEntry* output, size_t capacity, size_t& count, uint32_t& h
 
 void StartScan(const RosterEntry* roster, size_t count)
 {
+    InterlockedExchange(&g_bag1CompleteTick, 0);
     AcquireSRWLockExclusive(&g_snapshotLock);
     std::memset(&g_bag1, 0, sizeof(g_bag1));
     g_bag1.active = true;
@@ -9825,14 +9837,34 @@ uint32_t CurrentStatusFlags()
     return flags;
 }
 
-bool IsMainBagFull()
+bool IsMainBagSafeToOpen()
 {
+    if (!IsMainAutomationActive()) {
+        return false;
+    }
+    const DWORD completed = static_cast<DWORD>(
+        InterlockedCompareExchange(&g_bag1CompleteTick, 0, 0));
+    if (completed == 0 || GetGameTick() - completed > kBag1FreshMs) {
+        return false;
+    }
+
     AcquireSRWLockShared(&g_snapshotLock);
-    const bool full = g_bag1.complete &&
+    const bool knownAndNotFull =
+        g_bag1.active &&
+        g_bag1.complete &&
         g_bag1.capacity != 0 &&
-        g_bag1.occupied >= g_bag1.capacity;
+        g_bag1.occupied < g_bag1.capacity;
     ReleaseSRWLockShared(&g_snapshotLock);
-    return full;
+    return knownAndNotFull;
+}
+
+void InvalidateMainBagAfterOpen()
+{
+    AcquireSRWLockExclusive(&g_snapshotLock);
+    g_bag1.complete = false;
+    ReleaseSRWLockExclusive(&g_snapshotLock);
+    InterlockedExchange(&g_bag1CompleteTick, 0);
+    InterlockedExchange(&g_nextScanTick, 0);
 }
 
 void DrainPendingLog()
@@ -10708,6 +10740,7 @@ constexpr DWORD kEnterBattlefieldTimeoutMs = 8000;
 constexpr DWORD kEnterBattlefieldRetryMs = 60000;
 constexpr DWORD kWeekFreshMs = 300000;
 constexpr DWORD kWeekQueryIntervalMs = 20000;
+constexpr uintptr_t kMainAutomationSwitchOffset = 0x230284;
 
 static_assert(kMaxBagPages <= 32, "Bag page mask requires at most 32 pages");
 
@@ -10882,6 +10915,31 @@ uint32_t g_runGeneration = 0;
 uint32_t g_localNowStage = 0;
 uint32_t g_targetAllStage = 0;
 DWORD g_nextSendTick = 0;
+
+void CancelRunLocked(bool keepPendingForLateLog);
+
+bool IsMainAutomationActive()
+{
+    return g_mainBase != 0 &&
+        ReadGameU32(g_mainBase + kMainAutomationSwitchOffset) != 0;
+}
+
+void CancelForStoppedAutomationLocked()
+{
+    CancelRunLocked(false);
+    g_enterAttempt = EnterAttempt{};
+    std::memset(g_enterFailures, 0, sizeof(g_enterFailures));
+    g_week.valid = false;
+    g_lastWeekQueryTick = 0;
+    g_bagValid = false;
+    g_bagTick = 0;
+    g_bagCount = 0;
+    std::memset(g_bagCounts, 0, sizeof(g_bagCounts));
+    g_buildCount = 0;
+    std::memset(g_buildCounts, 0, sizeof(g_buildCounts));
+    g_buildPageMask = 0;
+    g_buildMaxPage = 0;
+}
 
 void WriteLogText(const wchar_t* text)
 {
@@ -11797,6 +11855,7 @@ void HandleItemUpdate(const BYTE* payload, uint32_t payloadLength)
 void HandleRecvPacket(uint32_t opcode, const BYTE* payload, uint32_t payloadLength)
 {
     if (g_mainBase == 0 || g_faulted != 0) return;
+    if (!IsMainAutomationActive()) return;
     const uint32_t packet = opcode & 0xFFFF;
     __try {
         switch (packet) {
@@ -11855,6 +11914,13 @@ void RequestMainBag()
 
 void PumpImpl(DWORD now)
 {
+    if (!IsMainAutomationActive()) {
+        AcquireSRWLockExclusive(&g_lock);
+        CancelForStoppedAutomationLocked();
+        ReleaseSRWLockExclusive(&g_lock);
+        return;
+    }
+
     if (InterlockedCompareExchange(&g_enabled, 0, 0) == 0) {
         AcquireSRWLockExclusive(&g_lock);
         if (g_pending.active && now - g_pending.deadlineTick < 0x80000000u) {
@@ -11951,6 +12017,7 @@ void TickImpl()
 {
     RefreshPersistentSwitch();
     if (InterlockedCompareExchange(&g_enabled, 0, 0) == 0) return;
+    if (!IsMainAutomationActive()) return;
 
     const DWORD now = GetGameTick();
     bool queryWeek = false;
@@ -20138,7 +20205,7 @@ void TickDecompose(DWORD now)
 
 bool TryOpenOneChest()
 {
-    if (SupremeWash::IsMainBagFull()) {
+    if (!SupremeWash::IsMainBagSafeToOpen()) {
         return false;
     }
 
@@ -20174,6 +20241,7 @@ bool TryOpenOneChest()
                 continue;
             }
 
+            SupremeWash::InvalidateMainBagAfterOpen();
             SendOpenChest(bagId, index);
             GameLog::Write(kUseLogFormat, name);
             return true;
