@@ -9865,6 +9865,10 @@ void InvalidateMainBagAfterOpen()
     ReleaseSRWLockExclusive(&g_snapshotLock);
     InterlockedExchange(&g_bag1CompleteTick, 0);
     InterlockedExchange(&g_nextScanTick, 0);
+    InterlockedExchange(&g_scanResultReady, 0);
+    InterlockedExchange(&g_scanActive, 0);
+    g_requestCursor = 0;
+    g_bag1Requested = false;
 }
 
 void DrainPendingLog()
@@ -10915,8 +10919,9 @@ uint32_t g_runGeneration = 0;
 uint32_t g_localNowStage = 0;
 uint32_t g_targetAllStage = 0;
 DWORD g_nextSendTick = 0;
+volatile LONG g_automationTrackingState = 0;
 
-void CancelRunLocked(bool keepPendingForLateLog);
+void ResetCharacterLocked(bool keepPendingForLateLog);
 
 bool IsMainAutomationActive()
 {
@@ -10926,19 +10931,33 @@ bool IsMainAutomationActive()
 
 void CancelForStoppedAutomationLocked()
 {
-    CancelRunLocked(false);
-    g_enterAttempt = EnterAttempt{};
-    std::memset(g_enterFailures, 0, sizeof(g_enterFailures));
-    g_week.valid = false;
-    g_lastWeekQueryTick = 0;
-    g_bagValid = false;
-    g_bagTick = 0;
-    g_bagCount = 0;
-    std::memset(g_bagCounts, 0, sizeof(g_bagCounts));
-    g_buildCount = 0;
-    std::memset(g_buildCounts, 0, sizeof(g_buildCounts));
-    g_buildPageMask = 0;
-    g_buildMaxPage = 0;
+    ResetCharacterLocked(false);
+}
+
+bool SyncMainAutomationState()
+{
+    constexpr LONG kActive = 0;
+    constexpr LONG kResetting = 1;
+    constexpr LONG kStopped = 2;
+
+    if (IsMainAutomationActive()) {
+        if (InterlockedCompareExchange(
+                &g_automationTrackingState, 0, 0) == kResetting) {
+            AcquireSRWLockShared(&g_lock);
+            ReleaseSRWLockShared(&g_lock);
+        }
+        InterlockedExchange(&g_automationTrackingState, kActive);
+        return true;
+    }
+
+    if (InterlockedCompareExchange(
+            &g_automationTrackingState, kResetting, kActive) == kActive) {
+        AcquireSRWLockExclusive(&g_lock);
+        CancelForStoppedAutomationLocked();
+        InterlockedExchange(&g_automationTrackingState, kStopped);
+        ReleaseSRWLockExclusive(&g_lock);
+    }
+    return false;
 }
 
 void WriteLogText(const wchar_t* text)
@@ -11855,7 +11874,7 @@ void HandleItemUpdate(const BYTE* payload, uint32_t payloadLength)
 void HandleRecvPacket(uint32_t opcode, const BYTE* payload, uint32_t payloadLength)
 {
     if (g_mainBase == 0 || g_faulted != 0) return;
-    if (!IsMainAutomationActive()) return;
+    if (!SyncMainAutomationState()) return;
     const uint32_t packet = opcode & 0xFFFF;
     __try {
         switch (packet) {
@@ -11914,12 +11933,7 @@ void RequestMainBag()
 
 void PumpImpl(DWORD now)
 {
-    if (!IsMainAutomationActive()) {
-        AcquireSRWLockExclusive(&g_lock);
-        CancelForStoppedAutomationLocked();
-        ReleaseSRWLockExclusive(&g_lock);
-        return;
-    }
+    if (!SyncMainAutomationState()) return;
 
     if (InterlockedCompareExchange(&g_enabled, 0, 0) == 0) {
         AcquireSRWLockExclusive(&g_lock);
@@ -12016,8 +12030,8 @@ void Pump()
 void TickImpl()
 {
     RefreshPersistentSwitch();
+    if (!SyncMainAutomationState()) return;
     if (InterlockedCompareExchange(&g_enabled, 0, 0) == 0) return;
-    if (!IsMainAutomationActive()) return;
 
     const DWORD now = GetGameTick();
     bool queryWeek = false;
