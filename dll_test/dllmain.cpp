@@ -4017,7 +4017,7 @@ bool PersistSwitch(LONG value);
 namespace CountryDonate
 {
 
-constexpr UINT kCheckboxId = 0x7B10;
+constexpr UINT kCheckboxId = 0x7B12;
 constexpr uint32_t kCountryQueryOpcode = 0x3AAD;
 constexpr uint32_t kCountryPanelOpcode = 0x3AAE;
 constexpr uint32_t kCountryDonateOpcode = 0x3AAF;
@@ -4808,6 +4808,12 @@ uint32_t g_orderExpectedLens[3]{};
 volatile LONG g_consolidateDone = 0;
 volatile LONG g_consolidateDueTick = 0;
 
+bool IsAutomationActive()
+{
+    // LegionDungeon::Handle1460 只在 state==5 時把 0x1460 當成軍團副本進場確認。
+    return InterlockedCompareExchange(&g_state, 0, 0) == 5;
+}
+
 bool BuildTickCode(uintptr_t base, CodeBuffer& code);
 void HandleRecvPacket(uint32_t opcode, const BYTE* payload, uint32_t payloadLength);
 }
@@ -5103,6 +5109,15 @@ volatile LONG g_configLastFallback = 0;
 volatile LONG g_configLastSlowLure = 1;
 HWND g_independentTimerHwnd = nullptr;
 
+bool IsBattleViewControlActive()
+{
+    return InterlockedCompareExchange(&g_lureSwitch, 0, 0) != 0 ||
+        InterlockedCompareExchange(&g_fallbackSwitch, 0, 0) != 0 ||
+        InterlockedCompareExchange(&g_phase, 0, 0) != 0 ||
+        (g_mainBase != 0 &&
+         *reinterpret_cast<volatile uint32_t*>(g_mainBase + 0x23040C) != 0);
+}
+
 const wchar_t kConfigSection[] = L"WorldWar";
 const wchar_t kLureKey[] = L"bLure";
 const wchar_t kFallbackKey[] = L"bFallback";
@@ -5330,7 +5345,7 @@ const JumpPatch kJumpPatches[] = {
     { "LGF 396F fast slot", 0x48578, 9, 128, LgfGuard::Build396FSlotCode },
     { "LGF 396D guard", 0x4AC30, 6, 128, LgfGuard::Build396DCode },
     { "LGF 3970 guard", 0x4AC90, 6, 128, LgfGuard::Build3970Code },
-    { "AutoLure dash main", 0x351F0, 6, 128, AutoLureDash::BuildMainCode },
+    { "AutoLure dash main", 0x351F0, 6, 160, AutoLureDash::BuildMainCode },
     { "AutoLure dash guard", 0x3B7A0, 6, 128, AutoLureDash::BuildGuardCode },
     { "AutoWorldWar blood guard", 0x3AA60, 9, 96, AutoLureDash::BuildAutoWorldWarGuardCode },
     { "AutoLure dash timer dispatch", 0x40320, 5, 128, AutoLureDash::BuildTimerDispatchCode },
@@ -8904,6 +8919,1193 @@ bool BuildCode(uintptr_t base, CodeBuffer& code)
 
 }
 
+namespace SupremeWash
+{
+
+constexpr UINT kCheckboxId = 0x7B11;
+constexpr wchar_t kConfigSection[] = L"MAIN";
+constexpr wchar_t kConfigKey[] = L"bSupremeWash";
+constexpr wchar_t kCheckboxText[] = L"\u81F3\u5C0A\u6D17\u934A";
+constexpr wchar_t kStatusMessageName[] = L"NINESPLAY_WASH_STATUS";
+constexpr wchar_t kLauncherHwndEnvironment[] = L"NINESPLAY_LAUNCHER_HWND";
+constexpr uint32_t kRequestBagInfoOpcode = 0x0B8A;
+constexpr uint32_t kLegacyBagUpdateOpcode = 0x0B8F;
+constexpr uint32_t kWashUpdateOpcode = 0x0BAE;
+constexpr uint32_t kWashStateRequestOpcode = 0x0BAD;
+constexpr uint32_t kBagUpdateV2Opcode = 0x0BCB;
+constexpr uint32_t kRequestConsumeOpcode = 0x0204;
+constexpr uint32_t kConfirmConsumeOpcode = 0x0205;
+constexpr uint32_t kConsumeCostOpcode = 0x0206;
+constexpr uint16_t kSupremeWashConsumeType = 9;
+constexpr uint32_t kMinimumTokens = 600;
+constexpr uint32_t kCostTimeoutMs = 5000;
+constexpr uint32_t kResultTimeoutMs = 15000;
+constexpr uint32_t kScanIntervalMs = 60000;
+constexpr uint32_t kScanAfterActionMs = 5000;
+constexpr uint32_t kWashInfoFreshMs = 120000;
+constexpr uint32_t kFailureCooldownMs = 30000;
+constexpr uint32_t kWashInfoIntervalMs = 60000;
+constexpr size_t kMaxHeroes = 40;
+constexpr size_t kRequestsPerTick = kMaxHeroes + 1;
+constexpr uint32_t kStatusCannotWash = 1;
+constexpr uint32_t kStatusBagFull = 2;
+constexpr uint32_t kStatusKnown = 4;
+const uint8_t kMaxWashAttrs[] = { 0, 0, 0, 0, 1, 2, 3 };
+
+enum PendingPhase : LONG
+{
+    kPendingIdle = 0,
+    kPendingAwaitCost = 1,
+    kPendingSendConfirm = 2,
+    kPendingAwaitResult = 3,
+};
+
+struct PacketReader
+{
+    const BYTE* cursor = nullptr;
+    const BYTE* end = nullptr;
+
+    bool CanRead(size_t bytes) const
+    {
+        return cursor && end && cursor <= end &&
+            bytes <= static_cast<size_t>(end - cursor);
+    }
+
+    bool ReadU8(uint8_t& value)
+    {
+        if (!CanRead(1)) return false;
+        value = *cursor++;
+        return true;
+    }
+
+    bool ReadU16(uint16_t& value)
+    {
+        if (!CanRead(2)) return false;
+        value = ReadBe16Unaligned(cursor);
+        cursor += 2;
+        return true;
+    }
+
+    bool ReadU32(uint32_t& value)
+    {
+        if (!CanRead(4)) return false;
+        value = ReadBe32Unaligned(cursor);
+        cursor += 4;
+        return true;
+    }
+
+    bool Skip(size_t bytes)
+    {
+        if (!CanRead(bytes)) return false;
+        cursor += bytes;
+        return true;
+    }
+
+    bool SkipString()
+    {
+        uint16_t length = 0;
+        return ReadU16(length) && Skip(length);
+    }
+
+    bool ReadString(wchar_t* output, size_t capacity)
+    {
+        uint16_t length = 0;
+        if (!output || capacity == 0 || !ReadU16(length) || !CanRead(length)) {
+            return false;
+        }
+        output[0] = 0;
+        if (length != 0) {
+            const int written = MultiByteToWideChar(
+                CP_UTF8,
+                0,
+                reinterpret_cast<const char*>(cursor),
+                length,
+                output,
+                static_cast<int>(capacity - 1));
+            if (written > 0) {
+                output[written] = 0;
+            }
+        }
+        cursor += length;
+        return true;
+    }
+};
+
+struct BagSnapshot
+{
+    uint32_t uuid0 = 0;
+    uint32_t uuid4 = 0;
+    uint32_t heroId = 0;
+    uint16_t capacity = 0;
+    uint32_t occupied = 0;
+    uint32_t pagesSeenMask = 0;
+    uint32_t maxPage = 0;
+    bool active = false;
+    bool complete = false;
+    bool freeCandidate = false;
+    bool supremeCandidate = false;
+    bool allAttributes16Candidate = false;
+    uint16_t supremeIndex = 0;
+    uint16_t supremeTotal = 0;
+    wchar_t heroName[64]{};
+    wchar_t supremeName[64]{};
+};
+
+struct RosterEntry
+{
+    uint32_t uuid0 = 0;
+    uint32_t uuid4 = 0;
+    uint32_t heroId = 0;
+    wchar_t heroName[64]{};
+};
+
+SRWLOCK g_snapshotLock = SRWLOCK_INIT;
+BagSnapshot g_bag1{};
+BagSnapshot g_heroBags[kMaxHeroes]{};
+volatile LONG g_heroSlotCount = 0;
+volatile LONG g_scanActive = 0;
+volatile LONG g_scanResultReady = 0;
+volatile LONG g_lastKnownStatusFlags = 0;
+volatile LONG g_nextScanTick = 0;
+volatile LONG g_washInfoValid = 0;
+volatile LONG g_lastWashInfoResponseTick = 0;
+volatile LONG g_freeCount = 0;
+volatile LONG g_tokenCount = 0;
+volatile LONG g_lastWashInfoRequestTick = 0;
+volatile LONG g_pendingPhase = kPendingIdle;
+volatile LONG g_pendingDeadline = 0;
+volatile LONG g_pendingBagId = 0;
+volatile LONG g_pendingIndex = 0;
+volatile LONG g_pendingHeroId = 0;
+volatile LONG g_pendingTotal = 0;
+volatile LONG g_pendingTokensBefore = 0;
+volatile LONG g_pendingLog = 0;
+volatile LONG g_cooldownUntil = 0;
+wchar_t g_pendingHeroName[64]{};
+wchar_t g_pendingName[64]{};
+volatile LONG g_uiSwitch = 0;
+volatile LONG g_uiSwitchKeyReady = 0;
+volatile LONG g_uiSwitchDirty = 0;
+volatile LONG g_enabled = 0;
+HWND g_checkboxHwnd = nullptr;
+void RefreshPersistentSwitch();
+HWND g_launcherHwnd = nullptr;
+bool g_launcherHwndResolved = false;
+UINT g_statusMessage = 0;
+uint32_t g_rosterHash = 0;
+uint32_t g_requestCursor = 0;
+bool g_bag1Requested = false;
+
+bool IsWashShape(uint8_t canEnhance, uint16_t rarity, uint16_t specCount)
+{
+    return canEnhance != 0 &&
+        rarity < _countof(kMaxWashAttrs) &&
+        specCount > 0 &&
+        specCount <= kMaxWashAttrs[rarity];
+}
+
+bool IsFreeTotal(uint16_t total)
+{
+    return (total >= 1 && total <= 11) || total == 15;
+}
+
+bool IsSupremeTotal(uint16_t total)
+{
+    return total >= 12 && total <= 14;
+}
+
+bool ParseItems(
+    PacketReader& reader,
+    uint16_t expectedBagId,
+    uint16_t itemCount,
+    BagSnapshot& snapshot)
+{
+    if (itemCount > 2048) return false;
+    for (uint16_t item = 0; item < itemCount; ++item) {
+        uint16_t bagId = 0;
+        uint16_t index = 0;
+        uint16_t ignored16 = 0;
+        uint16_t itemCountValue = 0;
+        uint16_t rarity = 0;
+        uint16_t templateBagId = 0;
+        uint16_t position = 0;
+        uint32_t ignored32 = 0;
+        uint8_t ignored8 = 0;
+        uint8_t canEnhance = 0;
+        wchar_t itemName[64]{};
+        if (!reader.ReadU16(bagId) ||
+            !reader.ReadU16(index) ||
+            !reader.ReadU16(ignored16) ||
+            !reader.ReadU32(ignored32) ||
+            !reader.ReadU8(ignored8) ||
+            !reader.ReadU8(canEnhance) ||
+            !reader.ReadU8(ignored8) ||
+            !reader.Skip(8) ||
+            !reader.SkipString() ||
+            !reader.ReadString(itemName, _countof(itemName)) ||
+            !reader.SkipString() ||
+            !reader.SkipString() ||
+            !reader.ReadU32(ignored32) ||
+            !reader.ReadU16(itemCountValue) ||
+            !reader.ReadU16(rarity) ||
+            !reader.ReadU16(templateBagId)) {
+            return false;
+        }
+        if (!reader.ReadU32(ignored32) ||
+            !reader.ReadU16(position) ||
+            !reader.ReadU16(ignored16) ||
+            !reader.ReadU16(ignored16) ||
+            !reader.ReadU16(ignored16)) {
+            return false;
+        }
+        (void)itemCountValue;
+        (void)templateBagId;
+
+        uint16_t baseCount = 0;
+        if (!reader.ReadU16(baseCount) || baseCount > 256) return false;
+        for (uint16_t base = 0; base < baseCount; ++base) {
+            if (!reader.Skip(2) || !reader.SkipString() || !reader.SkipString()) {
+                return false;
+            }
+        }
+
+        uint16_t specCount = 0;
+        uint16_t total = 0;
+        bool allAttributes16 = false;
+        if (!reader.ReadU16(specCount) || specCount > 64) return false;
+        allAttributes16 = specCount > 0;
+        for (uint16_t spec = 0; spec < specCount; ++spec) {
+            uint16_t level = 0;
+            if (!reader.SkipString() ||
+                !reader.ReadU16(level) ||
+                !reader.SkipString() ||
+                !reader.SkipString()) {
+                return false;
+            }
+            total = static_cast<uint16_t>(total + level);
+            if (level != 16) allAttributes16 = false;
+        }
+        if (!reader.SkipString()) return false;
+
+        const bool equipped = position >= 1 && position <= 6;
+        if (bagId == expectedBagId &&
+            allAttributes16 &&
+            (expectedBagId == 1 || equipped)) {
+            snapshot.allAttributes16Candidate = true;
+        }
+        if (bagId != expectedBagId ||
+            !IsWashShape(canEnhance, rarity, specCount)) {
+            continue;
+        }
+        if (IsFreeTotal(total) && (expectedBagId == 1 || equipped)) {
+            snapshot.freeCandidate = true;
+        }
+        if ((expectedBagId == 1 || equipped) &&
+            IsSupremeTotal(total) &&
+            !snapshot.supremeCandidate) {
+            snapshot.supremeCandidate = true;
+            snapshot.supremeIndex = index;
+            snapshot.supremeTotal = total;
+            std::wcsncpy(
+                snapshot.supremeName,
+                itemName,
+                _countof(snapshot.supremeName) - 1);
+            snapshot.supremeName[_countof(snapshot.supremeName) - 1] = 0;
+        }
+    }
+    return true;
+}
+
+BagSnapshot* FindHeroSnapshotLocked(uint32_t uuid0, uint32_t uuid4)
+{
+    const LONG count = InterlockedCompareExchange(&g_heroSlotCount, 0, 0);
+    for (LONG index = 0; index < count && index < static_cast<LONG>(kMaxHeroes); ++index) {
+        if (g_heroBags[index].active &&
+            g_heroBags[index].uuid0 == uuid0 &&
+            g_heroBags[index].uuid4 == uuid4) {
+            return &g_heroBags[index];
+        }
+    }
+    return nullptr;
+}
+
+void HandleBagUpdateV2(const BYTE* payload, uint32_t payloadLength)
+{
+    if (!payload || payloadLength < 0x16) return;
+    const uint32_t uuid0 = ReadU32Unaligned(payload);
+    const uint32_t uuid4 = ReadU32Unaligned(payload + 4);
+    PacketReader reader{ payload + 8, payload + payloadLength };
+    uint16_t bagId = 0;
+    uint16_t capacity = 0;
+    uint32_t page = 0;
+    uint32_t maxPage = 0;
+    uint16_t itemCount = 0;
+    if (!reader.ReadU16(bagId) ||
+        !reader.ReadU16(capacity) ||
+        !reader.ReadU32(page) ||
+        !reader.ReadU32(maxPage) ||
+        !reader.ReadU16(itemCount) ||
+        page == 0 ||
+        maxPage == 0 ||
+        maxPage > 32 ||
+        page > maxPage) {
+        return;
+    }
+
+    AcquireSRWLockExclusive(&g_snapshotLock);
+    BagSnapshot* snapshot = nullptr;
+    if (bagId == 1) {
+        snapshot = &g_bag1;
+    } else if (bagId == 2) {
+        snapshot = FindHeroSnapshotLocked(uuid0, uuid4);
+    }
+    if (!snapshot) {
+        ReleaseSRWLockExclusive(&g_snapshotLock);
+        return;
+    }
+
+    if (page == 1) {
+        const bool active = snapshot->active;
+        const uint32_t heroId = snapshot->heroId;
+        wchar_t heroName[64]{};
+        std::wcsncpy(heroName, snapshot->heroName, _countof(heroName) - 1);
+        std::memset(snapshot, 0, sizeof(*snapshot));
+        snapshot->active = active || snapshot == &g_bag1;
+        snapshot->uuid0 = uuid0;
+        snapshot->uuid4 = uuid4;
+        snapshot->heroId = heroId;
+        std::wcsncpy(snapshot->heroName, heroName, _countof(snapshot->heroName) - 1);
+        snapshot->maxPage = maxPage;
+    }
+    snapshot->capacity = capacity;
+    snapshot->maxPage = maxPage;
+    const uint32_t pageBit = 1u << (page - 1);
+    if ((snapshot->pagesSeenMask & pageBit) == 0) {
+        snapshot->pagesSeenMask |= pageBit;
+        snapshot->occupied += itemCount;
+        ParseItems(reader, bagId, itemCount, *snapshot);
+    }
+    uint32_t seen = 0;
+    for (uint32_t bit = 0; bit < maxPage; ++bit) {
+        if ((snapshot->pagesSeenMask & (1u << bit)) != 0) ++seen;
+    }
+    snapshot->complete = seen == maxPage;
+    ReleaseSRWLockExclusive(&g_snapshotLock);
+}
+
+void HandleLegacyBagUpdate(const BYTE* payload, uint32_t payloadLength)
+{
+    if (!payload || payloadLength < 14) return;
+    const uint32_t uuid0 = ReadU32Unaligned(payload);
+    const uint32_t uuid4 = ReadU32Unaligned(payload + 4);
+    PacketReader reader{ payload + 8, payload + payloadLength };
+    uint16_t bagId = 0;
+    uint16_t capacity = 0;
+    uint16_t itemCount = 0;
+    if (!reader.ReadU16(bagId) ||
+        !reader.ReadU16(capacity) ||
+        !reader.ReadU16(itemCount)) {
+        return;
+    }
+
+    AcquireSRWLockExclusive(&g_snapshotLock);
+    BagSnapshot* snapshot = bagId == 1
+        ? &g_bag1
+        : (bagId == 2 ? FindHeroSnapshotLocked(uuid0, uuid4) : nullptr);
+    if (snapshot) {
+        const bool active = snapshot->active;
+        const uint32_t heroId = snapshot->heroId;
+        wchar_t heroName[64]{};
+        std::wcsncpy(heroName, snapshot->heroName, _countof(heroName) - 1);
+        std::memset(snapshot, 0, sizeof(*snapshot));
+        snapshot->active = active || snapshot == &g_bag1;
+        snapshot->uuid0 = uuid0;
+        snapshot->uuid4 = uuid4;
+        snapshot->heroId = heroId;
+        std::wcsncpy(snapshot->heroName, heroName, _countof(snapshot->heroName) - 1);
+        snapshot->capacity = capacity;
+        snapshot->occupied = itemCount;
+        snapshot->maxPage = 1;
+        snapshot->pagesSeenMask = 1;
+        snapshot->complete = ParseItems(reader, bagId, itemCount, *snapshot);
+    }
+    ReleaseSRWLockExclusive(&g_snapshotLock);
+}
+
+bool ParseTokenCount(const char* json, size_t length, uint32_t& count)
+{
+    static const char key[] = "\"goldWashItemNum\"";
+    const size_t keyLength = sizeof(key) - 1;
+    if (!json || length < keyLength) return false;
+    for (size_t position = 0; position + keyLength <= length; ++position) {
+        if (std::memcmp(json + position, key, keyLength) != 0) continue;
+        size_t cursor = position + keyLength;
+        while (cursor < length && (json[cursor] == ' ' || json[cursor] == '\t')) ++cursor;
+        if (cursor >= length || json[cursor] != ':') return false;
+        ++cursor;
+        while (cursor < length && (json[cursor] == ' ' || json[cursor] == '\t')) ++cursor;
+        uint64_t value = 0;
+        bool digit = false;
+        while (cursor < length && json[cursor] >= '0' && json[cursor] <= '9') {
+            digit = true;
+            value = value * 10 + static_cast<unsigned>(json[cursor] - '0');
+            if (value > 0xFFFFFFFFull) return false;
+            ++cursor;
+        }
+        if (!digit) return false;
+        count = static_cast<uint32_t>(value);
+        return true;
+    }
+    return false;
+}
+
+void HandleWashUpdate(const BYTE* payload, uint32_t payloadLength)
+{
+    PacketReader reader{ payload, payload + payloadLength };
+    uint16_t freeCount = 0;
+    uint16_t totalFree = 0;
+    uint32_t timeFree = 0;
+    uint32_t goldNum = 0;
+    uint16_t jsonLength = 0;
+    if (!payload ||
+        !reader.ReadU16(freeCount) ||
+        !reader.ReadU16(totalFree) ||
+        !reader.ReadU32(timeFree) ||
+        !reader.ReadU32(goldNum) ||
+        !reader.ReadU16(jsonLength) ||
+        !reader.CanRead(jsonLength)) {
+        return;
+    }
+    (void)totalFree;
+    (void)timeFree;
+    (void)goldNum;
+    uint32_t tokenCount = 0;
+    if (!ParseTokenCount(
+            reinterpret_cast<const char*>(reader.cursor),
+            jsonLength,
+            tokenCount)) {
+        return;
+    }
+
+    InterlockedExchange(
+        &g_tokenCount,
+        static_cast<LONG>(tokenCount));
+    InterlockedExchange(&g_freeCount, static_cast<LONG>(freeCount));
+    InterlockedExchange(&g_washInfoValid, 1);
+    InterlockedExchange(&g_lastWashInfoResponseTick, static_cast<LONG>(GetTickCount()));
+
+    const LONG phase = InterlockedCompareExchange(&g_pendingPhase, 0, 0);
+    const DWORD now = GetTickCount();
+    if (phase == kPendingAwaitCost) {
+        const LONG before = InterlockedCompareExchange(&g_pendingTokensBefore, 0, 0);
+        if (tokenCount < static_cast<uint32_t>(before)) {
+            if (InterlockedCompareExchange(&g_pendingPhase, kPendingIdle, kPendingAwaitCost) ==
+                kPendingAwaitCost) {
+                // With the fourth consume parameter fixed to zero, the authoritative
+                // 0BAE decrease is the server's completion signal for the 516 request.
+                InterlockedExchange(&g_pendingLog, 1);
+                InterlockedExchange(&g_cooldownUntil, 0);
+                InterlockedExchange(&g_lastKnownStatusFlags, 0);
+                InterlockedExchange(&g_scanActive, 0);
+                InterlockedExchange(&g_scanResultReady, 0);
+                InterlockedExchange(
+                    &g_nextScanTick,
+                    static_cast<LONG>(now + kScanAfterActionMs));
+            }
+        } else if (tokenCount < kMinimumTokens) {
+            InterlockedExchange(&g_pendingPhase, kPendingIdle);
+            InterlockedExchange(&g_scanResultReady, 0);
+            InterlockedExchange(
+                &g_cooldownUntil,
+                static_cast<LONG>(now + kFailureCooldownMs));
+        }
+    } else if (phase == kPendingAwaitResult) {
+        const LONG before = InterlockedCompareExchange(&g_pendingTokensBefore, 0, 0);
+        if (InterlockedCompareExchange(&g_pendingPhase, kPendingIdle, kPendingAwaitResult) ==
+            kPendingAwaitResult) {
+            if (tokenCount < static_cast<uint32_t>(before)) {
+                InterlockedExchange(&g_pendingLog, 1);
+                InterlockedExchange(&g_cooldownUntil, 0);
+                InterlockedExchange(&g_lastKnownStatusFlags, 0);
+            } else {
+                InterlockedExchange(
+                    &g_cooldownUntil,
+                    static_cast<LONG>(now + kFailureCooldownMs));
+            }
+            InterlockedExchange(&g_scanActive, 0);
+            InterlockedExchange(&g_scanResultReady, 0);
+            InterlockedExchange(
+                &g_nextScanTick,
+                static_cast<LONG>(now + kScanAfterActionMs));
+        }
+    }
+}
+
+void HandleConsumeCost(const BYTE* payload, uint32_t payloadLength)
+{
+    if (InterlockedCompareExchange(&g_pendingPhase, 0, 0) != kPendingAwaitCost) {
+        return;
+    }
+    PacketReader reader{ payload, payload + payloadLength };
+    uint32_t consumeType = 0;
+    uint16_t parameterCount = 0;
+    uint32_t bagId = 0;
+    uint32_t index = 0;
+    uint32_t heroId = 0;
+    uint32_t useGold = 0;
+    uint32_t cost = 0;
+    if (!payload ||
+        !reader.ReadU32(consumeType) ||
+        !reader.ReadU16(parameterCount) ||
+        parameterCount != 4 ||
+        !reader.ReadU32(bagId) ||
+        !reader.ReadU32(index) ||
+        !reader.ReadU32(heroId) ||
+        !reader.ReadU32(useGold) ||
+        !reader.ReadU32(cost) ||
+        !reader.SkipString()) {
+        return;
+    }
+    if (consumeType != kSupremeWashConsumeType ||
+        useGold != 0 ||
+        static_cast<LONG>(bagId) != InterlockedCompareExchange(&g_pendingBagId, 0, 0) ||
+        static_cast<LONG>(index) != InterlockedCompareExchange(&g_pendingIndex, 0, 0) ||
+        static_cast<LONG>(heroId) != InterlockedCompareExchange(&g_pendingHeroId, 0, 0)) {
+        return;
+    }
+    if (cost == 0 && InterlockedCompareExchange(&g_tokenCount, 0, 0) >= static_cast<LONG>(kMinimumTokens)) {
+        InterlockedExchange(&g_pendingPhase, kPendingSendConfirm);
+    } else {
+        InterlockedExchange(&g_pendingPhase, kPendingIdle);
+        InterlockedExchange(&g_scanResultReady, 0);
+        InterlockedExchange(
+            &g_cooldownUntil,
+            static_cast<LONG>(GetTickCount() + kFailureCooldownMs));
+        InterlockedExchange(&g_lastWashInfoRequestTick, 0);
+    }
+}
+
+void HandleRecvPacket(uint32_t opcode, const BYTE* payload, uint32_t payloadLength)
+{
+    if (InterlockedCompareExchange(&g_enabled, 0, 0) == 0 &&
+        InterlockedCompareExchange(&g_pendingPhase, 0, 0) == kPendingIdle &&
+        g_mainBase &&
+        ReadGameU16(g_mainBase + 0x230438) == 0) {
+        return;
+    }
+    switch (opcode & 0xFFFF) {
+        case kBagUpdateV2Opcode:
+            HandleBagUpdateV2(payload, payloadLength);
+            break;
+        case kLegacyBagUpdateOpcode:
+            HandleLegacyBagUpdate(payload, payloadLength);
+            break;
+        case kWashUpdateOpcode:
+            HandleWashUpdate(payload, payloadLength);
+            break;
+        case kConsumeCostOpcode:
+            HandleConsumeCost(payload, payloadLength);
+            break;
+        default:
+            break;
+    }
+}
+
+void SendPacketWithEcx(
+    uint32_t ecxValue,
+    uint32_t opcode,
+    const void* payload,
+    uint32_t payloadLength)
+{
+    const uintptr_t sendAddress = g_mainBase + 0x4A360;
+    __asm {
+        mov ecx, ecxValue
+        push payloadLength
+        push payload
+        push opcode
+        call sendAddress
+    }
+}
+
+void RequestWashInfo()
+{
+    InterlockedExchange(&g_lastWashInfoRequestTick, static_cast<LONG>(GetTickCount()));
+    SendPacketWithEcx(0, kWashStateRequestOpcode, nullptr, 0);
+}
+
+void SendBagRequest(const RosterEntry& hero, bool storage)
+{
+    BYTE payload[10]{};
+    payload[1] = storage ? 1 : 2;
+    std::memcpy(payload + 2, &hero.uuid0, 4);
+    std::memcpy(payload + 6, &hero.uuid4, 4);
+    SendPacketWithEcx(hero.uuid0, kRequestBagInfoOpcode, payload, sizeof(payload));
+}
+
+void SendConsume(uint32_t opcode, uint32_t bagId, uint32_t index, uint32_t heroId)
+{
+    BYTE payload[22]{};
+    payload[0] = 0;
+    payload[1] = 0;
+    payload[2] = 0;
+    payload[3] = kSupremeWashConsumeType;
+    payload[4] = 0;
+    payload[5] = 4;
+    const uint32_t values[] = { bagId, index, heroId, 0 };
+    for (uint32_t valueIndex = 0; valueIndex < 4; ++valueIndex) {
+        const uint32_t value = values[valueIndex];
+        const uint32_t offset = 6 + valueIndex * 4;
+        payload[offset] = static_cast<BYTE>((value >> 24) & 0xFF);
+        payload[offset + 1] = static_cast<BYTE>((value >> 16) & 0xFF);
+        payload[offset + 2] = static_cast<BYTE>((value >> 8) & 0xFF);
+        payload[offset + 3] = static_cast<BYTE>(value & 0xFF);
+    }
+    SendPacketWithEcx(0, opcode, payload, sizeof(payload));
+}
+
+bool CopyRoster(RosterEntry* output, size_t capacity, size_t& count, uint32_t& hash)
+{
+    count = 0;
+    hash = 2166136261u;
+    if (!output || capacity == 0) return false;
+    AcquireSRWLockShared(&AutoExpBook::g_rosterLock);
+    const LONG deployed = static_cast<LONG>(AutoExpBook::g_deployedCount);
+    const LONG waiting = static_cast<LONG>(AutoExpBook::g_waitingCount);
+    for (LONG group = 0; group < 2; ++group) {
+        const LONG available = group == 0 ? deployed : waiting;
+        const AutoExpBook::HeroRecord* source =
+            group == 0 ? AutoExpBook::g_deployedHeroes : AutoExpBook::g_waitingHeroes;
+        const LONG limit = group == 0 ? 8 : 32;
+        for (LONG index = 0; index < available && index < limit; ++index) {
+            const AutoExpBook::HeroRecord& hero = source[index];
+            if (hero.heroId == 0 || (hero.uuid0 == 0 && hero.uuid4 == 0) ||
+                count >= capacity) {
+                continue;
+            }
+            bool duplicate = false;
+            for (size_t existing = 0; existing < count; ++existing) {
+                if (output[existing].uuid0 == hero.uuid0 &&
+                    output[existing].uuid4 == hero.uuid4) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) continue;
+            output[count].uuid0 = hero.uuid0;
+            output[count].uuid4 = hero.uuid4;
+            output[count].heroId = hero.heroId;
+            std::wcsncpy(output[count].heroName, hero.name, _countof(output[count].heroName) - 1);
+            output[count].heroName[_countof(output[count].heroName) - 1] = 0;
+            hash ^= hero.uuid0;
+            hash *= 16777619u;
+            hash ^= hero.uuid4;
+            hash *= 16777619u;
+            hash ^= hero.heroId;
+            hash *= 16777619u;
+            ++count;
+        }
+    }
+    ReleaseSRWLockShared(&AutoExpBook::g_rosterLock);
+    return count != 0;
+}
+
+void StartScan(const RosterEntry* roster, size_t count)
+{
+    AcquireSRWLockExclusive(&g_snapshotLock);
+    std::memset(&g_bag1, 0, sizeof(g_bag1));
+    g_bag1.active = true;
+    if (count != 0) {
+        g_bag1.heroId = roster[0].heroId;
+        std::wcsncpy(g_bag1.heroName, roster[0].heroName, _countof(g_bag1.heroName) - 1);
+    }
+    std::memset(g_heroBags, 0, sizeof(g_heroBags));
+    const size_t stored = count < kMaxHeroes ? count : kMaxHeroes;
+    for (size_t index = 0; index < stored; ++index) {
+        g_heroBags[index].active = true;
+        g_heroBags[index].uuid0 = roster[index].uuid0;
+        g_heroBags[index].uuid4 = roster[index].uuid4;
+        g_heroBags[index].heroId = roster[index].heroId;
+        std::wcsncpy(
+            g_heroBags[index].heroName,
+            roster[index].heroName,
+            _countof(g_heroBags[index].heroName) - 1);
+        g_heroBags[index].heroName[_countof(g_heroBags[index].heroName) - 1] = 0;
+    }
+    InterlockedExchange(&g_heroSlotCount, static_cast<LONG>(stored));
+    ReleaseSRWLockExclusive(&g_snapshotLock);
+    g_requestCursor = 0;
+    g_bag1Requested = false;
+    InterlockedExchange(&g_scanResultReady, 0);
+    InterlockedExchange(&g_scanActive, 1);
+}
+
+bool SnapshotHasFreeLocked()
+{
+    if (g_bag1.complete && g_bag1.freeCandidate) return true;
+    const LONG count = InterlockedCompareExchange(&g_heroSlotCount, 0, 0);
+    for (LONG index = 0; index < count; ++index) {
+        if (g_heroBags[index].complete && g_heroBags[index].freeCandidate) return true;
+    }
+    return false;
+}
+
+bool SnapshotHasSupremeLocked()
+{
+    if (g_bag1.complete && g_bag1.supremeCandidate) return true;
+    const LONG count = InterlockedCompareExchange(&g_heroSlotCount, 0, 0);
+    for (LONG index = 0; index < count; ++index) {
+        if (g_heroBags[index].complete && g_heroBags[index].supremeCandidate) return true;
+    }
+    return false;
+}
+
+bool SnapshotHasAllAttributes16Locked()
+{
+    if (g_bag1.complete && g_bag1.allAttributes16Candidate) return true;
+    const LONG count = InterlockedCompareExchange(&g_heroSlotCount, 0, 0);
+    for (LONG index = 0; index < count; ++index) {
+        if (g_heroBags[index].complete &&
+            g_heroBags[index].allAttributes16Candidate) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SnapshotCompleteLocked()
+{
+    if (!g_bag1.complete) return false;
+    const LONG count = InterlockedCompareExchange(&g_heroSlotCount, 0, 0);
+    for (LONG index = 0; index < count; ++index) {
+        if (!g_heroBags[index].complete) return false;
+    }
+    return true;
+}
+
+bool TakeSupremeCandidate(
+    uint32_t& bagId,
+    uint32_t& index,
+    uint32_t& heroId,
+    uint16_t& total,
+    wchar_t* itemOutput,
+    size_t itemOutputCapacity,
+    wchar_t* heroOutput,
+    size_t heroOutputCapacity)
+{
+    AcquireSRWLockShared(&g_snapshotLock);
+    const BagSnapshot* candidate = nullptr;
+    uint32_t candidateBagId = 0;
+    if (g_bag1.complete && g_bag1.supremeCandidate) {
+        candidate = &g_bag1;
+        candidateBagId = 1;
+    } else {
+        const LONG count = InterlockedCompareExchange(&g_heroSlotCount, 0, 0);
+        for (LONG slot = 0; slot < count; ++slot) {
+            if (g_heroBags[slot].complete && g_heroBags[slot].supremeCandidate) {
+                candidate = &g_heroBags[slot];
+                candidateBagId = 2;
+                break;
+            }
+        }
+    }
+    bool taken = false;
+    if (candidate && candidate->heroId != 0) {
+        bagId = candidateBagId;
+        index = candidate->supremeIndex;
+        heroId = candidate->heroId;
+        total = candidate->supremeTotal;
+        if (itemOutput && itemOutputCapacity != 0) {
+            std::wcsncpy(itemOutput, candidate->supremeName, itemOutputCapacity - 1);
+            itemOutput[itemOutputCapacity - 1] = 0;
+        }
+        if (heroOutput && heroOutputCapacity != 0) {
+            std::wcsncpy(heroOutput, candidate->heroName, heroOutputCapacity - 1);
+            heroOutput[heroOutputCapacity - 1] = 0;
+        }
+        taken = true;
+    }
+    ReleaseSRWLockShared(&g_snapshotLock);
+    return taken;
+}
+
+void ResolveLauncherHwnd()
+{
+    if (g_launcherHwndResolved) return;
+    g_launcherHwndResolved = true;
+    wchar_t value[32]{};
+    if (GetEnvironmentVariableW(
+            kLauncherHwndEnvironment,
+            value,
+            _countof(value)) == 0 ||
+        value[0] == 0) {
+        return;
+    }
+    uintptr_t parsed = 0;
+    for (const wchar_t* cursor = value; *cursor; ++cursor) {
+        if (*cursor < L'0' || *cursor > L'9') return;
+        parsed = parsed * 10 + static_cast<unsigned>(*cursor - L'0');
+        if (parsed > 0xFFFFFFFFull) return;
+    }
+    if (parsed != 0) g_launcherHwnd = reinterpret_cast<HWND>(parsed);
+    g_statusMessage = RegisterWindowMessageW(kStatusMessageName);
+}
+
+void ReportStatus(uint32_t flags)
+{
+    if (!g_launcherHwnd || !IsWindow(g_launcherHwnd)) return;
+    if (g_statusMessage == 0) g_statusMessage = RegisterWindowMessageW(kStatusMessageName);
+    if (g_statusMessage != 0) {
+        PostMessageW(
+            g_launcherHwnd,
+            g_statusMessage,
+            static_cast<WPARAM>(GetCurrentProcessId()),
+            static_cast<LPARAM>(flags));
+    }
+}
+
+uint32_t CurrentStatusFlags()
+{
+    if (!g_mainBase ||
+        InterlockedCompareExchange(&g_pendingPhase, 0, 0) != kPendingIdle ||
+        InterlockedCompareExchange(&g_scanResultReady, 0, 0) == 0) {
+        return 0;
+    }
+    AcquireSRWLockShared(&g_snapshotLock);
+    const bool complete = SnapshotCompleteLocked();
+    const bool freeCandidate = SnapshotHasFreeLocked();
+    const bool supremeCandidate = SnapshotHasSupremeLocked();
+    const bool allAttributes16 = SnapshotHasAllAttributes16Locked();
+    const bool bagFull = g_bag1.complete &&
+        g_bag1.capacity != 0 &&
+        g_bag1.occupied >= g_bag1.capacity;
+    ReleaseSRWLockShared(&g_snapshotLock);
+    if (!complete) return 0;
+
+    const bool hasWashableEquipment = freeCandidate || supremeCandidate;
+    uint32_t flags = kStatusKnown;
+    if (!hasWashableEquipment && allAttributes16) {
+        flags |= kStatusCannotWash;
+        if (bagFull) flags |= kStatusBagFull;
+    }
+    return flags;
+}
+
+void DrainPendingLog()
+{
+    if (InterlockedExchange(&g_pendingLog, 0) == 0) return;
+    wchar_t name[64]{};
+    wchar_t heroName[64]{};
+    AcquireSRWLockShared(&g_snapshotLock);
+    std::wcsncpy(name, g_pendingName, _countof(name) - 1);
+    std::wcsncpy(heroName, g_pendingHeroName, _countof(heroName) - 1);
+    ReleaseSRWLockShared(&g_snapshotLock);
+    const DWORD bagId = static_cast<DWORD>(
+        InterlockedCompareExchange(&g_pendingBagId, 0, 0));
+    const DWORD total = static_cast<DWORD>(
+        InterlockedCompareExchange(&g_pendingTotal, 0, 0));
+    const DWORD tokens = static_cast<DWORD>(
+        InterlockedCompareExchange(&g_tokenCount, 0, 0));
+    if (bagId == 1) {
+        GameLog::Write(
+            L"\u81F3\u5C0A\u6D17\u934A\uFF1A\u4E3B\u80CC\u5305 %s  \u8A5E\u689D\u7E3D\u548C=%u  \u81F3\u5C0A\u6D17\u934A\u4EE4\u5269\u9918=%u",
+            name,
+            total,
+            tokens);
+    } else {
+        GameLog::Write(
+            L"\u81F3\u5C0A\u6D17\u934A\uFF1A%s(%u) %s  \u8A5E\u689D\u7E3D\u548C=%u  \u81F3\u5C0A\u6D17\u934A\u4EE4\u5269\u9918=%u",
+            heroName,
+            static_cast<DWORD>(InterlockedCompareExchange(&g_pendingHeroId, 0, 0)),
+            name,
+            total,
+            tokens);
+    }
+}
+
+void Tick()
+{
+    RefreshPersistentSwitch();
+    ResolveLauncherHwnd();
+    DrainPendingLog();
+    if (!g_mainBase) return;
+    const DWORD now = GetTickCount();
+
+    const LONG phase = InterlockedCompareExchange(&g_pendingPhase, 0, 0);
+    const DWORD deadline = static_cast<DWORD>(InterlockedCompareExchange(&g_pendingDeadline, 0, 0));
+    if ((phase == kPendingAwaitCost || phase == kPendingAwaitResult) &&
+        static_cast<LONG>(now - deadline) >= 0) {
+        InterlockedExchange(&g_pendingPhase, kPendingIdle);
+        InterlockedExchange(&g_scanResultReady, 0);
+        InterlockedExchange(&g_lastKnownStatusFlags, 0);
+        InterlockedExchange(&g_cooldownUntil, static_cast<LONG>(now + kFailureCooldownMs));
+        InterlockedExchange(&g_scanActive, 0);
+        InterlockedExchange(&g_nextScanTick, static_cast<LONG>(now + kScanAfterActionMs));
+    }
+    if (InterlockedCompareExchange(&g_pendingPhase, 0, 0) == kPendingSendConfirm) {
+        if (InterlockedCompareExchange(&g_tokenCount, 0, 0) < static_cast<LONG>(kMinimumTokens)) {
+            InterlockedExchange(&g_pendingPhase, kPendingIdle);
+            InterlockedExchange(&g_scanResultReady, 0);
+            InterlockedExchange(&g_lastKnownStatusFlags, 0);
+            InterlockedExchange(&g_cooldownUntil, static_cast<LONG>(now + kFailureCooldownMs));
+            InterlockedExchange(&g_scanActive, 0);
+            InterlockedExchange(&g_nextScanTick, static_cast<LONG>(now + kScanAfterActionMs));
+            ReportStatus(0);
+            return;
+        }
+        InterlockedExchange(&g_pendingPhase, kPendingAwaitResult);
+        InterlockedExchange(&g_pendingDeadline, static_cast<LONG>(now + kResultTimeoutMs));
+        SendConsume(
+            kConfirmConsumeOpcode,
+            static_cast<uint32_t>(InterlockedCompareExchange(&g_pendingBagId, 0, 0)),
+            static_cast<uint32_t>(InterlockedCompareExchange(&g_pendingIndex, 0, 0)),
+            static_cast<uint32_t>(InterlockedCompareExchange(&g_pendingHeroId, 0, 0)));
+        RequestWashInfo();
+    }
+
+    const DWORD lastInfo = static_cast<DWORD>(
+        InterlockedCompareExchange(&g_lastWashInfoRequestTick, 0, 0));
+    if (lastInfo == 0 || now - lastInfo >= kWashInfoIntervalMs) {
+        RequestWashInfo();
+    }
+
+    RosterEntry roster[kMaxHeroes]{};
+    size_t rosterCount = 0;
+    uint32_t rosterHash = 0;
+    if (CopyRoster(roster, kMaxHeroes, rosterCount, rosterHash)) {
+        if (g_rosterHash != 0 && g_rosterHash != rosterHash) {
+            InterlockedExchange(&g_scanActive, 0);
+            InterlockedExchange(&g_scanResultReady, 0);
+            InterlockedExchange(&g_lastKnownStatusFlags, 0);
+            InterlockedExchange(&g_nextScanTick, static_cast<LONG>(now));
+            if (InterlockedCompareExchange(&g_pendingPhase, 0, 0) == kPendingAwaitCost) {
+                InterlockedExchange(&g_pendingPhase, kPendingIdle);
+            }
+        }
+        g_rosterHash = rosterHash;
+    }
+
+    if (InterlockedCompareExchange(&g_scanActive, 0, 0) == 0) {
+        const DWORD nextScan = static_cast<DWORD>(InterlockedCompareExchange(&g_nextScanTick, 0, 0));
+        if (rosterCount != 0 && (nextScan == 0 || static_cast<LONG>(now - nextScan) >= 0)) {
+            StartScan(roster, rosterCount);
+        }
+    }
+    if (InterlockedCompareExchange(&g_scanActive, 0, 0) != 0) {
+        size_t requests = 0;
+        if (!g_bag1Requested && rosterCount != 0) {
+            SendBagRequest(roster[0], true);
+            g_bag1Requested = true;
+            ++requests;
+        }
+        while (requests < kRequestsPerTick && g_requestCursor < rosterCount) {
+            SendBagRequest(roster[g_requestCursor], false);
+            ++g_requestCursor;
+            ++requests;
+        }
+    }
+
+    if (InterlockedCompareExchange(&g_pendingPhase, 0, 0) == kPendingIdle &&
+        InterlockedCompareExchange(&g_enabled, 0, 0) != 0 &&
+        InterlockedCompareExchange(&g_tokenCount, 0, 0) >= static_cast<LONG>(kMinimumTokens) &&
+        static_cast<LONG>(now - static_cast<DWORD>(InterlockedCompareExchange(&g_cooldownUntil, 0, 0))) >= 0) {
+        uint32_t bagId = 0;
+        uint32_t index = 0;
+        uint32_t heroId = 0;
+        uint16_t total = 0;
+        wchar_t name[64]{};
+        wchar_t heroName[64]{};
+        if (TakeSupremeCandidate(
+                bagId,
+                index,
+                heroId,
+                total,
+                name,
+                _countof(name),
+                heroName,
+                _countof(heroName))) {
+            AcquireSRWLockExclusive(&g_snapshotLock);
+            std::wcsncpy(g_pendingName, name, _countof(g_pendingName) - 1);
+            g_pendingName[_countof(g_pendingName) - 1] = 0;
+            std::wcsncpy(g_pendingHeroName, heroName, _countof(g_pendingHeroName) - 1);
+            g_pendingHeroName[_countof(g_pendingHeroName) - 1] = 0;
+            ReleaseSRWLockExclusive(&g_snapshotLock);
+            InterlockedExchange(&g_pendingBagId, static_cast<LONG>(bagId));
+            InterlockedExchange(&g_pendingIndex, static_cast<LONG>(index));
+            InterlockedExchange(&g_pendingHeroId, static_cast<LONG>(heroId));
+            InterlockedExchange(&g_pendingTotal, static_cast<LONG>(total));
+            InterlockedExchange(
+                &g_pendingTokensBefore,
+                InterlockedCompareExchange(&g_tokenCount, 0, 0));
+            InterlockedExchange(&g_pendingDeadline, static_cast<LONG>(now + kCostTimeoutMs));
+            InterlockedExchange(&g_pendingPhase, kPendingAwaitCost);
+            SendConsume(kRequestConsumeOpcode, bagId, index, heroId);
+        }
+    }
+
+    if (InterlockedCompareExchange(&g_pendingPhase, 0, 0) == kPendingIdle &&
+        InterlockedCompareExchange(&g_scanActive, 0, 0) != 0) {
+        bool scanComplete = false;
+        AcquireSRWLockShared(&g_snapshotLock);
+        scanComplete = SnapshotCompleteLocked();
+        ReleaseSRWLockShared(&g_snapshotLock);
+        if (scanComplete) {
+            InterlockedExchange(&g_scanResultReady, 1);
+            InterlockedExchange(&g_scanActive, 0);
+            InterlockedExchange(&g_nextScanTick, static_cast<LONG>(now + kScanIntervalMs));
+        }
+    }
+    uint32_t status = CurrentStatusFlags();
+    if ((status & kStatusKnown) != 0) {
+        InterlockedExchange(&g_lastKnownStatusFlags, static_cast<LONG>(status));
+    } else if (status == 0 &&
+        InterlockedCompareExchange(&g_pendingPhase, 0, 0) == kPendingIdle &&
+        InterlockedCompareExchange(&g_scanActive, 0, 0) != 0) {
+        // A periodic refresh replaces the snapshots but does not make the
+        // previously observed state unknown. Keep it until the new pages arrive.
+        status = static_cast<uint32_t>(
+            InterlockedCompareExchange(&g_lastKnownStatusFlags, 0, 0));
+    }
+    ReportStatus(status);
+}
+
+bool PersistSwitch(LONG value)
+{
+    const wchar_t* path = nullptr;
+    if (!TaskDispatchUi::TryGetConfigPath(&path)) return false;
+    __try {
+        if (!WritePrivateProfileStringW(
+                kConfigSection,
+                kConfigKey,
+                value != 0 ? L"1" : L"0",
+                path)) {
+            return false;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    InterlockedExchange(&g_uiSwitchKeyReady, 1);
+    InterlockedExchange(&g_uiSwitchDirty, 0);
+    return true;
+}
+
+bool LoadSwitch()
+{
+    const wchar_t* path = nullptr;
+    if (!TaskDispatchUi::TryGetConfigPath(&path)) return false;
+    __try {
+        wchar_t value[16]{};
+        const wchar_t missingMarker[] = { 0xFFFF, 0x0000 };
+        const DWORD length = GetPrivateProfileStringW(
+            kConfigSection,
+            kConfigKey,
+            missingMarker,
+            value,
+            _countof(value),
+            path);
+        const bool missing = length == 0 ||
+            (length == 1 && value[0] == missingMarker[0] && value[1] == L'\0');
+        if (missing) {
+            InterlockedExchange(&g_uiSwitch, 0);
+            InterlockedExchange(&g_enabled, 0);
+            return PersistSwitch(0);
+        }
+        const LONG enabled = GetPrivateProfileIntW(
+            kConfigSection,
+            kConfigKey,
+            0,
+            path) != 0 ? 1 : 0;
+        InterlockedExchange(&g_uiSwitch, enabled);
+        InterlockedExchange(&g_enabled, enabled);
+        InterlockedExchange(&g_uiSwitchKeyReady, 1);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void RefreshPersistentSwitch()
+{
+    if (InterlockedCompareExchange(&g_uiSwitchKeyReady, 0, 0) != 0) return;
+    const bool ready = InterlockedCompareExchange(&g_uiSwitchDirty, 0, 0) != 0
+        ? PersistSwitch(g_uiSwitch)
+        : LoadSwitch();
+    if (ready && g_checkboxHwnd && IsWindow(g_checkboxHwnd)) {
+        SendMessageW(
+            g_checkboxHwnd,
+            BM_SETCHECK,
+            g_uiSwitch != 0 ? BST_CHECKED : BST_UNCHECKED,
+            0);
+    }
+}
+
+void SyncUiSwitch()
+{
+    if (!g_checkboxHwnd || !IsWindow(g_checkboxHwnd)) return;
+    const LONG value =
+        SendMessageW(g_checkboxHwnd, BM_GETCHECK, 0, 0) != 0 ? 1 : 0;
+    InterlockedExchange(&g_uiSwitch, value);
+    InterlockedExchange(&g_enabled, value);
+    InterlockedExchange(&g_uiSwitchDirty, 1);
+    PersistSwitch(value);
+}
+
+bool HandleUiCommand(WPARAM wParam)
+{
+    if (LOWORD(wParam) != kCheckboxId) return false;
+    SyncUiSwitch();
+    return true;
+}
+
+void EnsureCheckbox(HWND parent, int x, int y, int width, int height)
+{
+    if (g_checkboxHwnd && IsWindow(g_checkboxHwnd)) return;
+    g_checkboxHwnd = CreateWindowExW(
+        0,
+        L"Button",
+        kCheckboxText,
+        0x50018003,
+        x,
+        y,
+        width,
+        height,
+        parent,
+        reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kCheckboxId)),
+        nullptr,
+        nullptr);
+}
+
+void SetCheckboxFont(HFONT font)
+{
+    if (g_checkboxHwnd && IsWindow(g_checkboxHwnd) && font) {
+        SendMessageW(
+            g_checkboxHwnd,
+            WM_SETFONT,
+            reinterpret_cast<WPARAM>(font),
+            TRUE);
+    }
+}
+
+void ShowCheckbox()
+{
+    if (!g_checkboxHwnd || !IsWindow(g_checkboxHwnd)) return;
+    SendMessageW(
+        g_checkboxHwnd,
+        BM_SETCHECK,
+        g_uiSwitch != 0 ? BST_CHECKED : BST_UNCHECKED,
+        0);
+    ShowWindow(g_checkboxHwnd, SW_SHOW);
+}
+
+void DestroyCheckbox()
+{
+    if (g_checkboxHwnd && IsWindow(g_checkboxHwnd)) {
+        DestroyWindow(g_checkboxHwnd);
+    }
+    g_checkboxHwnd = nullptr;
+}
+
+}
+
 namespace AlBattle
 {
 
@@ -9416,6 +10618,1371 @@ void ResetForWorldChange()
 {
     std::memset(const_cast<BYTE*>(g_cityStates), kCityUnknown, sizeof(g_cityStates));
     std::memset(const_cast<LONG*>(g_cityUpdateTicks), 0, sizeof(g_cityUpdateTicks));
+}
+
+}
+
+namespace BarbarianBorrow
+{
+
+constexpr UINT kCheckboxId = 0x7B13;
+const wchar_t kConfigKey[] = L"bBarbarianBorrow";
+constexpr uint32_t kCharacterDetailOpcode = 0x062D;
+constexpr uint32_t kPropertyChangedNumberOpcode = 0x0610;
+constexpr uint32_t kEnterBattlefieldOpcode = 0x1460;
+constexpr uint32_t kBattleFinishRewardOpcode = 0x1464;
+constexpr uint32_t kRoleListOpcode = 0x04B7;
+constexpr uint32_t kWeekTaskQueryOpcode = 0x4BAF;
+constexpr uint32_t kWeekTaskPanelOpcode = 0x4BB0;
+constexpr uint32_t kBagUpdateV2Opcode = 0x0BCB;
+constexpr uint32_t kItemUpdateOpcode = 0x0B87;
+constexpr uint32_t kRequestBagInfoOpcode = 0x0B8A;
+constexpr uint32_t kEnterBattlefieldRequestOpcode = 0x145B;
+constexpr uint32_t kSingleBorrowOpcode = 0x147F;
+constexpr uint32_t kFiveBorrowOpcode = 0x1484;
+constexpr uint32_t kPropertyCityId = 419;
+constexpr uint32_t kPropertyHeroState = 433;
+constexpr uint32_t kPropertyHeroBattleType = 441;
+constexpr uint32_t kPropertyFreeBorrowCount = 442;
+constexpr uint16_t kMainBagId = 1;
+constexpr size_t kMaxHeroes = 64;
+constexpr size_t kMaxParticipants = 64;
+constexpr size_t kMaxBagEntries = 512;
+constexpr uint16_t kMaxBagPages = 32;
+constexpr DWORD kSendIntervalMs = 500;
+constexpr DWORD kConfirmTimeoutMs = 5000;
+constexpr DWORD kEnterBattlefieldTimeoutMs = 8000;
+constexpr DWORD kEnterBattlefieldRetryMs = 60000;
+constexpr DWORD kWeekFreshMs = 300000;
+constexpr DWORD kWeekQueryIntervalMs = 20000;
+
+static_assert(kMaxBagPages <= 32, "Bag page mask requires at most 32 pages");
+
+enum ResourceKind : LONG
+{
+    kResourceNone = 0,
+    kResourceFree = 1,
+    kResourceToken = 2
+};
+
+struct PacketReader
+{
+    const BYTE* cursor = nullptr;
+    const BYTE* end = nullptr;
+
+    bool CanRead(size_t bytes) const
+    {
+        return cursor && end && cursor <= end &&
+            bytes <= static_cast<size_t>(end - cursor);
+    }
+
+    bool ReadByte(BYTE& value)
+    {
+        if (!CanRead(1)) return false;
+        value = *cursor++;
+        return true;
+    }
+
+    bool ReadU16(uint16_t& value)
+    {
+        if (!CanRead(2)) return false;
+        value = ReadBe16Unaligned(cursor);
+        cursor += 2;
+        return true;
+    }
+
+    bool ReadU32(uint32_t& value)
+    {
+        if (!CanRead(4)) return false;
+        value = ReadBe32Unaligned(cursor);
+        cursor += 4;
+        return true;
+    }
+
+    bool ReadUuid(uint32_t& first, uint32_t& second)
+    {
+        return ReadU32(first) && ReadU32(second);
+    }
+
+    bool Skip(size_t bytes)
+    {
+        if (!CanRead(bytes)) return false;
+        cursor += bytes;
+        return true;
+    }
+
+    bool ReadUtf(const BYTE*& text, uint16_t& length)
+    {
+        text = nullptr;
+        length = 0;
+        if (!ReadU16(length) || !CanRead(length)) return false;
+        text = cursor;
+        cursor += length;
+        return true;
+    }
+
+    bool SkipUtf()
+    {
+        const BYTE* text = nullptr;
+        uint16_t length = 0;
+        return ReadUtf(text, length);
+    }
+};
+
+struct HeroSnapshot
+{
+    uint32_t uuidFirst = 0;
+    uint32_t uuidSecond = 0;
+    uint32_t cityId = 0;
+    uint32_t heroState = 0;
+    uint32_t battleType = 0;
+    bool used = false;
+    bool cityKnown = false;
+    bool stateKnown = false;
+    bool typeKnown = false;
+};
+
+struct BattleSnapshot
+{
+    bool active = false;
+    uint32_t battleType = 0;
+    uint32_t mapId = 0;
+    uint32_t ownerFirst = 0;
+    uint32_t ownerSecond = 0;
+    uint32_t participants[kMaxParticipants * 2]{};
+    size_t participantCount = 0;
+    uint32_t freeItemId = 0;
+    uint32_t battleGeneration = 0;
+    bool crossBattle = false;
+};
+
+struct WeekSnapshot
+{
+    bool valid = false;
+    uint32_t taskId = 0;
+    uint32_t taskType = 0;
+    uint32_t taskState = 0;
+    uint32_t nowStage = 0;
+    uint32_t allStage = 0;
+    DWORD recvTick = 0;
+};
+
+struct CountEntry
+{
+    uint32_t templateId = 0;
+    uint32_t count = 0;
+};
+
+struct PendingBorrow
+{
+    bool active = false;
+    bool retired = false;
+    LONG kind = kResourceNone;
+    LONG amount = 0;
+    LONG beforeCount = -1;
+    DWORD sendTick = 0;
+    DWORD deadlineTick = 0;
+};
+
+struct EnterAttempt
+{
+    bool active = false;
+    uint32_t uuidFirst = 0;
+    uint32_t uuidSecond = 0;
+    DWORD deadlineTick = 0;
+};
+
+struct EnterFailure
+{
+    uint32_t uuidFirst = 0;
+    uint32_t uuidSecond = 0;
+    DWORD retryTick = 0;
+};
+
+SRWLOCK g_lock = SRWLOCK_INIT;
+volatile LONG g_faulted = 0;
+volatile LONG g_switchLoaded = 0;
+volatile LONG g_enabled = 0;
+volatile LONG g_settingsLogged = 0;
+LONG g_country = -1;
+LONG g_freeCount = -1;
+HeroSnapshot g_heroes[kMaxHeroes]{};
+BattleSnapshot g_battle{};
+static_assert(
+    sizeof(g_battle.participants) == kMaxParticipants * 2 * sizeof(uint32_t),
+    "Battle participant storage must hold UUID pairs");
+WeekSnapshot g_week{};
+DWORD g_lastWeekQueryTick = 0;
+bool g_bagValid = false;
+DWORD g_bagTick = 0;
+CountEntry g_bagCounts[kMaxBagEntries]{};
+size_t g_bagCount = 0;
+CountEntry g_buildCounts[kMaxBagEntries]{};
+size_t g_buildCount = 0;
+uint32_t g_buildPageMask = 0;
+uint16_t g_buildMaxPage = 0;
+PendingBorrow g_pending{};
+EnterAttempt g_enterAttempt{};
+EnterFailure g_enterFailures[8]{};
+bool g_running = false;
+uint32_t g_runGeneration = 0;
+uint32_t g_localNowStage = 0;
+uint32_t g_targetAllStage = 0;
+DWORD g_nextSendTick = 0;
+
+void WriteLogText(const wchar_t* text)
+{
+    if (text && *text) {
+        GameLog::Write(L"%s", text);
+    }
+}
+
+void WriteBorrowLog(LONG amount)
+{
+    if (amount >= 5) {
+        WriteLogText(L"\u883B\u5340\u501F\u5175 x 5");
+    } else if (amount > 0) {
+        WriteLogText(L"\u883B\u5340\u501F\u5175");
+    }
+}
+
+void WriteSettingsLog(LONG country, uint32_t remaining)
+{
+    const wchar_t* name = country == 1 ? L"\u9B4F" :
+        (country == 2 ? L"\u8700" :
+            (country == 3 ? L"\u5433" : L"?"));
+    wchar_t text[128]{};
+    _snwprintf_s(
+        text,
+        _countof(text),
+        _TRUNCATE,
+        L"\u883B\u5340\u501F\u5175\u8A2D\u5B9A: %s \u5269\u9918\u6B21\u6578: %u",
+        name,
+        static_cast<unsigned>(remaining));
+    WriteLogText(text);
+}
+
+void SendNativePacket(uint32_t opcode, const void* payload, uint32_t payloadLength)
+{
+    if (g_mainBase == 0) return;
+    using SendPacketFn = void(__stdcall*)(uint32_t, const void*, uint32_t);
+    reinterpret_cast<SendPacketFn>(g_mainBase + 0x4A360)(
+        opcode, payload, payloadLength);
+}
+
+void SendBagRequestWithEcx(
+    uint32_t ecxValue,
+    const void* payload,
+    uint32_t payloadLength)
+{
+    const uintptr_t sendAddress = g_mainBase + 0x4A360;
+    __asm {
+        mov ecx, ecxValue
+        push payloadLength
+        push payload
+        push 0B8Ah
+        call sendAddress
+    }
+}
+
+HeroSnapshot* FindHeroLocked(uint32_t first, uint32_t second, bool create)
+{
+    for (size_t i = 0; i < kMaxHeroes; ++i) {
+        if (g_heroes[i].used &&
+            g_heroes[i].uuidFirst == first &&
+            g_heroes[i].uuidSecond == second) {
+            return &g_heroes[i];
+        }
+    }
+    if (!create) return nullptr;
+    for (size_t i = 0; i < kMaxHeroes; ++i) {
+        if (!g_heroes[i].used) {
+            g_heroes[i] = HeroSnapshot{};
+            g_heroes[i].used = true;
+            g_heroes[i].uuidFirst = first;
+            g_heroes[i].uuidSecond = second;
+            return &g_heroes[i];
+        }
+    }
+    return nullptr;
+}
+
+bool IsParticipantLocked(uint32_t first, uint32_t second)
+{
+    if (g_battle.participantCount > kMaxParticipants) {
+        return false;
+    }
+    for (size_t i = 0; i < g_battle.participantCount; ++i) {
+        if (g_battle.participants[i * 2] == first &&
+            g_battle.participants[i * 2 + 1] == second) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void StoreBe32(BYTE* output, uint32_t value)
+{
+    output[0] = static_cast<BYTE>((value >> 24) & 0xFF);
+    output[1] = static_cast<BYTE>((value >> 16) & 0xFF);
+    output[2] = static_cast<BYTE>((value >> 8) & 0xFF);
+    output[3] = static_cast<BYTE>(value & 0xFF);
+}
+
+bool IsCountryNameSupported(LONG country)
+{
+    return country >= 1 && country <= 3;
+}
+
+bool IsTargetCity(LONG country, uint32_t cityId)
+{
+    if (country == 1) {
+        return cityId == 162 || cityId == 164 || cityId == 165;
+    }
+    if (country == 2) {
+        return cityId == 24 || cityId == 23 || cityId == 62;
+    }
+    if (country == 3) {
+        return cityId == 212 || cityId == 246 || cityId == 209;
+    }
+    return false;
+}
+
+bool IsTargetBattleType(uint32_t battleType)
+{
+    // AS BattleUI 在 CountryOrTribeOrCrossOrCountry 顯示借兵入口。
+    // 本模組只接普通世界進場，因此排除 cross 的 10，保留其餘普通國戰／部族類型。
+    return battleType == 3 || battleType == 7 || battleType == 16 ||
+        battleType == 17 || battleType == 26;
+}
+
+bool IsWorldEligibleHeroLocked(const HeroSnapshot& hero)
+{
+    return hero.used && hero.cityKnown && hero.stateKnown && hero.typeKnown &&
+        IsTargetCity(g_country, hero.cityId) &&
+        (hero.heroState & 2u) != 0 &&
+        IsTargetBattleType(hero.battleType);
+}
+
+void MarkEnterFailureLocked(uint32_t first, uint32_t second, DWORD now)
+{
+    EnterFailure* target = nullptr;
+    for (size_t i = 0; i < _countof(g_enterFailures); ++i) {
+        if (g_enterFailures[i].uuidFirst == first &&
+            g_enterFailures[i].uuidSecond == second) {
+            target = &g_enterFailures[i];
+            break;
+        }
+    }
+    if (!target) {
+        for (size_t i = 0; i < _countof(g_enterFailures); ++i) {
+            if (g_enterFailures[i].uuidFirst == 0 &&
+                g_enterFailures[i].uuidSecond == 0) {
+                target = &g_enterFailures[i];
+                break;
+            }
+        }
+    }
+    if (!target) {
+        target = &g_enterFailures[0];
+        for (size_t i = 1; i < _countof(g_enterFailures); ++i) {
+            if (static_cast<LONG>(g_enterFailures[i].retryTick - now) <
+                static_cast<LONG>(target->retryTick - now)) {
+                target = &g_enterFailures[i];
+            }
+        }
+    }
+    target->uuidFirst = first;
+    target->uuidSecond = second;
+    target->retryTick = now + kEnterBattlefieldRetryMs;
+}
+
+bool EnterRecentlyFailedLocked(uint32_t first, uint32_t second, DWORD now)
+{
+    for (size_t i = 0; i < _countof(g_enterFailures); ++i) {
+        EnterFailure& failure = g_enterFailures[i];
+        if (failure.uuidFirst != first || failure.uuidSecond != second) continue;
+        if (failure.retryTick == 0 ||
+            static_cast<LONG>(failure.retryTick - now) <= 0) {
+            failure = EnterFailure{};
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool ChooseEnterCandidateLocked(
+    DWORD now,
+    uint32_t& first,
+    uint32_t& second)
+{
+    for (size_t i = 0; i < kMaxHeroes; ++i) {
+        const HeroSnapshot& hero = g_heroes[i];
+        if (!IsWorldEligibleHeroLocked(hero) ||
+            (g_battle.active &&
+             IsParticipantLocked(hero.uuidFirst, hero.uuidSecond)) ||
+            EnterRecentlyFailedLocked(
+                hero.uuidFirst, hero.uuidSecond, now)) {
+            continue;
+        }
+        first = hero.uuidFirst;
+        second = hero.uuidSecond;
+        return true;
+    }
+    return false;
+}
+
+bool OtherBattleViewControlActive()
+{
+    // 0x1460 是共用回包。逐鹿、練功房與 DLL 自動國戰正在控制戰場時，
+    // 不可由蠻區借兵插入查看請求，避免被它們誤認成自己的戰鬥。
+    return InterlockedCompareExchange(
+               &DianFengZhuLu::g_battleActive, 0, 0) != 0 ||
+        LegionDungeon::IsAutomationActive() ||
+        AutoLureDash::IsBattleViewControlActive();
+}
+
+bool GateValidLocked()
+{
+    if (!IsCountryNameSupported(g_country) || !g_battle.active ||
+        g_battle.crossBattle || !IsTargetBattleType(g_battle.battleType) ||
+        g_battle.participantCount > kMaxParticipants) {
+        return false;
+    }
+    for (size_t i = 0; i < kMaxHeroes; ++i) {
+        const HeroSnapshot& hero = g_heroes[i];
+        if (!hero.used || !hero.cityKnown || !hero.stateKnown || !hero.typeKnown) {
+            continue;
+        }
+        if (!IsTargetCity(g_country, hero.cityId) ||
+            (hero.heroState & 2u) == 0 ||
+            !IsTargetBattleType(hero.battleType) ||
+            !IsParticipantLocked(hero.uuidFirst, hero.uuidSecond)) {
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool WeekFreshLocked(DWORD now)
+{
+    return g_week.valid && now - g_week.recvTick <= kWeekFreshMs;
+}
+
+uint32_t RemainingStageLocked()
+{
+    const uint32_t used = g_running ?
+        g_localNowStage :
+        (g_week.valid ? g_week.nowStage : 0);
+    const uint32_t limit = g_running ? g_targetAllStage : g_week.allStage;
+    return used < limit ? limit - used : 0;
+}
+
+void CancelRunLocked(bool keepPendingForLateLog)
+{
+    g_running = false;
+    ++g_runGeneration;
+    g_nextSendTick = 0;
+    if (g_pending.active) {
+        if (keepPendingForLateLog) {
+            g_pending.retired = true;
+        } else {
+            g_pending = PendingBorrow{};
+        }
+    }
+}
+
+void ResetCharacterLocked(bool keepPendingForLateLog)
+{
+    CancelRunLocked(keepPendingForLateLog);
+    g_enterAttempt = EnterAttempt{};
+    std::memset(g_enterFailures, 0, sizeof(g_enterFailures));
+    std::memset(g_heroes, 0, sizeof(g_heroes));
+    g_country = -1;
+    g_freeCount = -1;
+    g_battle = BattleSnapshot{};
+    g_week = WeekSnapshot{};
+    g_lastWeekQueryTick = 0;
+    g_bagValid = false;
+    g_bagTick = 0;
+    g_bagCount = 0;
+    std::memset(g_bagCounts, 0, sizeof(g_bagCounts));
+    g_buildCount = 0;
+    std::memset(g_buildCounts, 0, sizeof(g_buildCounts));
+    g_buildPageMask = 0;
+    g_buildMaxPage = 0;
+}
+
+void ClearBattleLocked()
+{
+    CancelRunLocked(true);
+    g_battle.active = false;
+    g_battle.participants[0] = 0;
+    g_battle.participantCount = 0;
+    g_battle.freeItemId = 0;
+    g_battle.battleType = 0;
+    g_battle.mapId = 0;
+}
+
+LONG ConfirmPendingLocked(LONG kind, LONG newCount)
+{
+    if (!g_pending.active || g_pending.kind != kind ||
+        g_pending.amount <= 0 || g_pending.beforeCount < g_pending.amount ||
+        newCount != g_pending.beforeCount - g_pending.amount) {
+        return 0;
+    }
+
+    const LONG amount = g_pending.amount;
+    const bool retired = g_pending.retired;
+    const DWORD sendTick = g_pending.sendTick;
+    g_pending = PendingBorrow{};
+    if (!retired && g_running) {
+        if (g_targetAllStage > g_localNowStage) {
+            const uint32_t add = static_cast<uint32_t>(amount);
+            const uint32_t remaining = g_targetAllStage - g_localNowStage;
+            g_localNowStage += add < remaining ? add : remaining;
+        }
+        if (g_localNowStage >= g_targetAllStage) {
+            g_running = false;
+            ++g_runGeneration;
+            g_nextSendTick = 0;
+        } else {
+            g_nextSendTick = sendTick + kSendIntervalMs;
+        }
+    }
+    return amount;
+}
+
+void SetEnabled(LONG enabled);
+
+bool ReadConfiguredSwitch(LONG& value)
+{
+    const wchar_t* path = nullptr;
+    if (!TaskDispatchUi::TryGetConfigPath(&path) || !path) return false;
+    __try {
+        value = GetPrivateProfileIntW(
+            L"WorldWar", kConfigKey, 0, path) != 0 ? 1 : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+void RefreshPersistentSwitch()
+{
+    if (InterlockedCompareExchange(&g_switchLoaded, 0, 0) != 0) return;
+    LONG value = 0;
+    if (!ReadConfiguredSwitch(value)) return;
+    InterlockedExchange(&g_switchLoaded, 1);
+    SetEnabled(value);
+}
+
+void SetEnabled(LONG enabled)
+{
+    const LONG next = enabled != 0 && g_faulted == 0 ? 1 : 0;
+    const LONG previous = InterlockedExchange(&g_enabled, next);
+    InterlockedExchange(&g_switchLoaded, 1);
+    if (g_faulted != 0) return;
+    if (previous == next) return;
+
+    AcquireSRWLockExclusive(&g_lock);
+    InterlockedExchange(&g_settingsLogged, 0);
+    if (next == 0) {
+        CancelRunLocked(true);
+        g_enterAttempt = EnterAttempt{};
+        std::memset(g_enterFailures, 0, sizeof(g_enterFailures));
+    } else {
+        g_week.valid = false;
+        g_lastWeekQueryTick = 0;
+        g_enterAttempt = EnterAttempt{};
+        std::memset(g_enterFailures, 0, sizeof(g_enterFailures));
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+bool ParseCountry(
+    const BYTE* payload,
+    uint32_t payloadLength,
+    uint32_t& first,
+    uint32_t& second,
+    LONG& country)
+{
+    if (!payload) return false;
+    PacketReader reader{ payload, payload + payloadLength };
+    uint16_t level = 0;
+    uint32_t ignored = 0;
+    uint16_t rawCountry = 0;
+    if (!reader.ReadU32(first) || !reader.ReadU32(second) ||
+        !reader.SkipUtf() || !reader.ReadU16(level) ||
+        !reader.ReadU32(ignored) || !reader.ReadU32(ignored) ||
+        !reader.ReadU16(rawCountry)) {
+        return false;
+    }
+    country = static_cast<LONG>(rawCountry);
+    return true;
+}
+
+void HandleCharacterDetail(const BYTE* payload, uint32_t payloadLength)
+{
+    uint32_t first = 0;
+    uint32_t second = 0;
+    LONG country = -1;
+    if (!ParseCountry(payload, payloadLength, first, second, country)) return;
+    AcquireSRWLockExclusive(&g_lock);
+    ResetCharacterLocked(true);
+    g_country = country;
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+void HandlePropertyChanged(const BYTE* payload, uint32_t payloadLength)
+{
+    if (!payload) return;
+    PacketReader reader{ payload, payload + payloadLength };
+    uint16_t category = 0;
+    uint16_t count = 0;
+    uint32_t first = 0;
+    uint32_t second = 0;
+    if (!reader.ReadU16(category) || !reader.ReadUuid(first, second) ||
+        !reader.ReadU16(count) || count > 128) {
+        return;
+    }
+
+    uint32_t cityId = 0;
+    uint32_t heroState = 0;
+    uint32_t battleType = 0;
+    bool hasCity = false;
+    bool hasState = false;
+    bool hasType = false;
+    LONG freeCount = -1;
+    bool hasFree = false;
+    for (uint16_t i = 0; i < count; ++i) {
+        uint32_t key = 0;
+        uint32_t value = 0;
+        if (!reader.ReadU32(key) || !reader.ReadU32(value) || !reader.SkipUtf()) {
+            return;
+        }
+        if (key == kPropertyCityId) {
+            cityId = value;
+            hasCity = true;
+        } else if (key == kPropertyHeroState) {
+            heroState = value;
+            hasState = true;
+        } else if (key == kPropertyHeroBattleType) {
+            battleType = value;
+            hasType = true;
+        } else if (key == kPropertyFreeBorrowCount) {
+            freeCount = static_cast<LONG>(value);
+            hasFree = true;
+        }
+    }
+
+    LONG logAmount = 0;
+    AcquireSRWLockExclusive(&g_lock);
+    if (category == 2 && (hasCity || hasState || hasType)) {
+        HeroSnapshot* hero = FindHeroLocked(first, second, true);
+        if (hero) {
+            if (hasCity) {
+                hero->cityId = cityId;
+                hero->cityKnown = true;
+            }
+            if (hasState) {
+                hero->heroState = heroState;
+                hero->stateKnown = true;
+            }
+            if (hasType) {
+                hero->battleType = battleType;
+                hero->typeKnown = true;
+            }
+        }
+    }
+    if (hasFree) {
+        g_freeCount = freeCount;
+        logAmount = ConfirmPendingLocked(kResourceFree, freeCount);
+    }
+    if (g_running && !GateValidLocked()) {
+        CancelRunLocked(true);
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    WriteBorrowLog(logAmount);
+}
+
+bool ParseFreeItemId(
+    const BYTE* json,
+    uint16_t length,
+    uint32_t& value)
+{
+    static const char key[] = "\"freeItemId\"";
+    const size_t keyLength = sizeof(key) - 1;
+    if (!json || length < keyLength) return false;
+    for (size_t i = 0; i + keyLength <= length; ++i) {
+        if (std::memcmp(json + i, key, keyLength) != 0) continue;
+        size_t cursor = i + keyLength;
+        while (cursor < length && (json[cursor] == ' ' || json[cursor] == '\t')) ++cursor;
+        if (cursor >= length || json[cursor] != ':') continue;
+        ++cursor;
+        while (cursor < length && (json[cursor] == ' ' || json[cursor] == '\t')) ++cursor;
+        if (cursor < length && json[cursor] == '"') ++cursor;
+        uint64_t parsed = 0;
+        bool digit = false;
+        while (cursor < length && json[cursor] >= '0' && json[cursor] <= '9') {
+            digit = true;
+            parsed = parsed * 10 + static_cast<unsigned>(json[cursor++] - '0');
+            if (parsed > 0xFFFFFFFFull) return false;
+        }
+        if (!digit) continue;
+        value = static_cast<uint32_t>(parsed);
+        return true;
+    }
+    return false;
+}
+
+bool JsonHasTrue(const BYTE* json, uint16_t length, const char* keyName)
+{
+    if (!json || !keyName || !*keyName) return false;
+    char pattern[64]{};
+    _snprintf_s(pattern, _countof(pattern), _TRUNCATE, "\"%s\":true", keyName);
+    const size_t patternLength = std::strlen(pattern);
+    if (patternLength == 0 || patternLength > length) return false;
+    for (size_t i = 0; i + patternLength <= length; ++i) {
+        if (std::memcmp(json + i, pattern, patternLength) == 0) return true;
+    }
+    return false;
+}
+
+bool ReadBattleHero(PacketReader& reader, uint32_t& first, uint32_t& second)
+{
+    uint32_t ignored32 = 0;
+    uint16_t ignored16 = 0;
+    BYTE ignored8 = 0;
+    if (!reader.ReadUuid(first, second) ||
+        !reader.SkipUtf() || !reader.SkipUtf() ||
+        !reader.Skip(20) || !reader.ReadU16(ignored16) ||
+        !reader.ReadU16(ignored16) || !reader.ReadByte(ignored8) ||
+        !reader.ReadByte(ignored8) || !reader.ReadByte(ignored8) ||
+        !reader.ReadU16(ignored16) || !reader.ReadByte(ignored8) ||
+        !reader.SkipUtf() || !reader.ReadU32(ignored32)) {
+        return false;
+    }
+    uint16_t tacticCount = 0;
+    if (!reader.ReadU16(tacticCount) || tacticCount > 128) return false;
+    for (uint16_t i = 0; i < tacticCount; ++i) {
+        if (!reader.ReadU32(ignored32) || !reader.SkipUtf() || !reader.SkipUtf()) {
+            return false;
+        }
+    }
+    return reader.SkipUtf();
+}
+
+void HandleEnterBattlefield(const BYTE* payload, uint32_t payloadLength)
+{
+    if (!payload) return;
+    PacketReader reader{ payload, payload + payloadLength };
+    uint32_t battleType = 0;
+    uint32_t mapId = 0;
+    uint32_t ownerFirst = 0;
+    uint32_t ownerSecond = 0;
+    uint16_t attackerCount = 0;
+    uint16_t defenderCount = 0;
+    uint32_t participants[kMaxParticipants * 2]{};
+    size_t participantCount = 0;
+    if (!reader.ReadU32(battleType) || !reader.ReadU32(mapId) ||
+        !reader.ReadUuid(ownerFirst, ownerSecond) ||
+        !reader.ReadU16(attackerCount) || attackerCount > 128) {
+        return;
+    }
+    for (uint16_t i = 0; i < attackerCount; ++i) {
+        uint32_t first = 0;
+        uint32_t second = 0;
+        if (!ReadBattleHero(reader, first, second)) return;
+        if (participantCount < kMaxParticipants) {
+            participants[participantCount * 2] = first;
+            participants[participantCount * 2 + 1] = second;
+            ++participantCount;
+        }
+    }
+    if (!reader.ReadU16(defenderCount) || defenderCount > 128) return;
+    for (uint16_t i = 0; i < defenderCount; ++i) {
+        uint32_t first = 0;
+        uint32_t second = 0;
+        if (!ReadBattleHero(reader, first, second)) return;
+        if (participantCount < kMaxParticipants) {
+            participants[participantCount * 2] = first;
+            participants[participantCount * 2 + 1] = second;
+            ++participantCount;
+        }
+    }
+    uint32_t ignored32 = 0;
+    const BYTE* extraJson = nullptr;
+    uint16_t extraLength = 0;
+    if (!reader.SkipUtf() || !reader.ReadU32(ignored32) ||
+        !reader.SkipUtf() || !reader.ReadUtf(extraJson, extraLength)) {
+        return;
+    }
+    uint32_t freeItemId = 0;
+    const bool hasFreeItem = ParseFreeItemId(extraJson, extraLength, freeItemId) &&
+        freeItemId != 0;
+
+    AcquireSRWLockExclusive(&g_lock);
+    CancelRunLocked(true);
+    g_battle = BattleSnapshot{};
+    g_battle.active = true;
+    g_battle.battleType = battleType;
+    g_battle.mapId = mapId;
+    g_battle.ownerFirst = ownerFirst;
+    g_battle.ownerSecond = ownerSecond;
+    g_battle.participantCount = participantCount;
+    std::memcpy(
+        g_battle.participants,
+        participants,
+        sizeof(g_battle.participants));
+    g_battle.freeItemId = hasFreeItem ? freeItemId : 0;
+    g_battle.crossBattle = JsonHasTrue(extraJson, extraLength, "cross");
+    ++g_battle.battleGeneration;
+    if (g_enterAttempt.active) {
+        bool matched = false;
+        for (size_t i = 0; i < participantCount; ++i) {
+            if (participants[i * 2] == g_enterAttempt.uuidFirst &&
+                participants[i * 2 + 1] == g_enterAttempt.uuidSecond) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            MarkEnterFailureLocked(
+                g_enterAttempt.uuidFirst,
+                g_enterAttempt.uuidSecond,
+                GetGameTick());
+        }
+        g_enterAttempt = EnterAttempt{};
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+bool UtfContainsBorrow(const BYTE* text, uint16_t length)
+{
+    if (!text || length == 0) return false;
+    wchar_t name[256]{};
+    const int converted = MultiByteToWideChar(
+        CP_UTF8, 0, reinterpret_cast<const char*>(text), length,
+        name, static_cast<int>(_countof(name) - 1));
+    if (converted <= 0) return false;
+    name[converted] = L'\0';
+    return std::wcsstr(name, L"\u501F\u5175") != nullptr;
+}
+
+bool SkipBonusList(PacketReader& reader)
+{
+    uint16_t count = 0;
+    if (!reader.ReadU16(count) || count > 128) return false;
+    for (uint16_t i = 0; i < count; ++i) {
+        uint16_t type = 0;
+        uint32_t value = 0;
+        if (!reader.ReadU16(type) || !reader.ReadU32(value) || !reader.SkipUtf()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void HandleWeekPanel(const BYTE* payload, uint32_t payloadLength)
+{
+    if (!payload) return;
+    PacketReader reader{ payload, payload + payloadLength };
+    uint32_t ignored32 = 0;
+    BYTE ignored8 = 0;
+    uint16_t scoreCount = 0;
+    if (!reader.ReadU32(ignored32) || !reader.ReadU32(ignored32) ||
+        !reader.ReadByte(ignored8) || !reader.ReadU16(scoreCount) ||
+        scoreCount > 128) {
+        return;
+    }
+    for (uint16_t i = 0; i < scoreCount; ++i) {
+        if (!reader.ReadU32(ignored32) || !reader.SkipUtf() ||
+            !SkipBonusList(reader) || !reader.ReadU32(ignored32) ||
+            !reader.ReadU32(ignored32) || !reader.SkipUtf()) {
+            return;
+        }
+    }
+
+    uint16_t taskCount = 0;
+    if (!reader.ReadU16(taskCount) || taskCount > 128) return;
+    bool found = false;
+    uint32_t selectedTaskId = 0;
+    uint32_t selectedTaskType = 0;
+    uint32_t selectedTaskState = 0;
+    uint32_t selectedNowStage = 0;
+    uint32_t selectedAllStage = 0;
+    for (uint16_t i = 0; i < taskCount; ++i) {
+        const BYTE* name = nullptr;
+        uint16_t nameLength = 0;
+        uint32_t taskId = 0;
+        uint32_t taskType = 0;
+        uint32_t taskState = 0;
+        uint32_t nowStage = 0;
+        uint32_t allStage = 0;
+        if (!reader.ReadU32(taskId) || !reader.ReadUtf(name, nameLength) ||
+            !reader.SkipUtf() || !reader.ReadU32(taskType) ||
+            !reader.SkipUtf() || !reader.SkipUtf() ||
+            !reader.ReadU32(taskState) || !SkipBonusList(reader) ||
+            !reader.ReadU32(ignored32) || !reader.ReadU32(nowStage) ||
+            !reader.ReadU32(allStage) || !reader.SkipUtf()) {
+            return;
+        }
+        if (!found && allStage > 0 && UtfContainsBorrow(name, nameLength)) {
+            found = true;
+            selectedTaskId = taskId;
+            selectedTaskType = taskType;
+            selectedTaskState = taskState;
+            selectedNowStage = nowStage;
+            selectedAllStage = allStage;
+        }
+    }
+    if (!reader.SkipUtf()) return;
+
+    LONG logAmount = 0;
+    AcquireSRWLockExclusive(&g_lock);
+    g_week = WeekSnapshot{};
+    g_week.valid = found;
+    if (found) {
+        g_week.taskId = selectedTaskId;
+        g_week.taskType = selectedTaskType;
+        g_week.taskState = selectedTaskState;
+        g_week.nowStage = selectedNowStage;
+        g_week.allStage = selectedAllStage;
+        g_week.recvTick = GetGameTick();
+        if (g_running) {
+            if (selectedNowStage > g_localNowStage) {
+                g_localNowStage = selectedNowStage < selectedAllStage ?
+                    selectedNowStage : selectedAllStage;
+            }
+            g_targetAllStage = selectedAllStage;
+            if (g_localNowStage >= g_targetAllStage) {
+                CancelRunLocked(true);
+            }
+        }
+    } else if (g_running) {
+        CancelRunLocked(true);
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    WriteBorrowLog(logAmount);
+}
+
+bool ReadCommonItem(
+    PacketReader& reader,
+    uint16_t& bagId,
+    uint32_t& templateId,
+    uint16_t& count)
+{
+    uint16_t ignored16 = 0;
+    uint32_t ignored32 = 0;
+    BYTE ignored8 = 0;
+    uint16_t baseCount = 0;
+    uint16_t specCount = 0;
+    if (!reader.ReadU16(bagId) || !reader.ReadU16(ignored16) ||
+        !reader.ReadU16(ignored16) || !reader.ReadU32(ignored32) ||
+        !reader.ReadByte(ignored8) || !reader.ReadByte(ignored8) ||
+        !reader.ReadByte(ignored8) || !reader.Skip(8) ||
+        !reader.SkipUtf() || !reader.SkipUtf() || !reader.SkipUtf() ||
+        !reader.SkipUtf() || !reader.ReadU32(templateId) ||
+        !reader.ReadU16(count) || !reader.ReadU16(ignored16) ||
+        !reader.ReadU16(ignored16) || !reader.ReadU32(ignored32) ||
+        !reader.ReadU16(ignored16) || !reader.ReadU16(ignored16) ||
+        !reader.ReadU16(ignored16) || !reader.ReadU16(ignored16) ||
+        !reader.ReadU16(baseCount) || baseCount > 256) {
+        return false;
+    }
+    for (uint16_t i = 0; i < baseCount; ++i) {
+        if (!reader.ReadU16(ignored16) || !reader.SkipUtf() || !reader.SkipUtf()) {
+            return false;
+        }
+    }
+    if (!reader.ReadU16(specCount) || specCount > 64) return false;
+    for (uint16_t i = 0; i < specCount; ++i) {
+        if (!reader.SkipUtf() || !reader.ReadU16(ignored16) ||
+            !reader.SkipUtf() || !reader.SkipUtf()) {
+            return false;
+        }
+    }
+    return reader.SkipUtf();
+}
+
+void AddCount(CountEntry* entries, size_t& count, uint32_t templateId, uint32_t value)
+{
+    if (templateId == 0 || value == 0) return;
+    for (size_t i = 0; i < count; ++i) {
+        if (entries[i].templateId == templateId) {
+            entries[i].count += value;
+            return;
+        }
+    }
+    if (count < kMaxBagEntries) {
+        entries[count].templateId = templateId;
+        entries[count].count = value;
+        ++count;
+    }
+}
+
+uint32_t CountForTemplateLocked(uint32_t templateId)
+{
+    for (size_t i = 0; i < g_bagCount; ++i) {
+        if (g_bagCounts[i].templateId == templateId) return g_bagCounts[i].count;
+    }
+    return 0;
+}
+
+void SetTemplateCountLocked(uint32_t templateId, uint32_t count)
+{
+    for (size_t i = 0; i < g_bagCount; ++i) {
+        if (g_bagCounts[i].templateId == templateId) {
+            g_bagCounts[i].count = count;
+            return;
+        }
+    }
+    if (count != 0 && g_bagCount < kMaxBagEntries) {
+        g_bagCounts[g_bagCount].templateId = templateId;
+        g_bagCounts[g_bagCount].count = count;
+        ++g_bagCount;
+    }
+}
+
+void HandleBagUpdateV2(const BYTE* payload, uint32_t payloadLength)
+{
+    if (!payload || payloadLength < 0x16) return;
+    PacketReader reader{ payload + 8, payload + payloadLength };
+    uint16_t bagId = 0;
+    uint16_t capacity = 0;
+    uint32_t page = 0;
+    uint32_t maxPage = 0;
+    uint16_t itemCount = 0;
+    if (!reader.ReadU16(bagId) || !reader.ReadU16(capacity) ||
+        !reader.ReadU32(page) || !reader.ReadU32(maxPage) ||
+        !reader.ReadU16(itemCount) || page == 0 || maxPage == 0 ||
+        maxPage > kMaxBagPages || page > maxPage || itemCount > 2048) {
+        return;
+    }
+    if (bagId != kMainBagId) return;
+
+    CountEntry pageCounts[kMaxBagEntries]{};
+    size_t pageCount = 0;
+    for (uint16_t i = 0; i < itemCount; ++i) {
+        uint16_t itemBagId = 0;
+        uint32_t templateId = 0;
+        uint16_t count = 0;
+        if (!ReadCommonItem(reader, itemBagId, templateId, count)) return;
+        if (itemBagId == kMainBagId) {
+            AddCount(pageCounts, pageCount, templateId, count);
+        }
+    }
+    if (!reader.SkipUtf()) return;
+
+    LONG logAmount = 0;
+    AcquireSRWLockExclusive(&g_lock);
+    const uint32_t bit = 1u << (page - 1);
+    if (page == 1) {
+        g_buildCount = 0;
+        std::memset(g_buildCounts, 0, sizeof(g_buildCounts));
+        g_buildPageMask = 0;
+        g_buildMaxPage = static_cast<uint16_t>(maxPage);
+    } else if (g_buildMaxPage != maxPage || g_buildPageMask == 0) {
+        ReleaseSRWLockExclusive(&g_lock);
+        return;
+    }
+    if ((g_buildPageMask & bit) == 0) {
+        g_buildPageMask |= bit;
+        for (size_t i = 0; i < pageCount; ++i) {
+            AddCount(
+                g_buildCounts,
+                g_buildCount,
+                pageCounts[i].templateId,
+                pageCounts[i].count);
+        }
+    }
+    uint32_t seen = 0;
+    for (uint16_t i = 0; i < g_buildMaxPage; ++i) {
+        if ((g_buildPageMask & (1u << i)) != 0) ++seen;
+    }
+    if (seen == g_buildMaxPage) {
+        std::memcpy(g_bagCounts, g_buildCounts, sizeof(g_bagCounts));
+        g_bagCount = g_buildCount;
+        g_bagValid = true;
+        g_bagTick = GetGameTick();
+        if (g_battle.active && g_battle.freeItemId != 0) {
+            const LONG tokenCount = static_cast<LONG>(
+                CountForTemplateLocked(g_battle.freeItemId));
+            logAmount = ConfirmPendingLocked(kResourceToken, tokenCount);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    WriteBorrowLog(logAmount);
+    (void)capacity;
+}
+
+void HandleItemUpdate(const BYTE* payload, uint32_t payloadLength)
+{
+    if (!payload) return;
+    PacketReader reader{ payload, payload + payloadLength };
+    uint16_t bagId = 0;
+    uint32_t templateId = 0;
+    uint16_t count = 0;
+    if (!ReadCommonItem(reader, bagId, templateId, count)) return;
+    if (bagId != kMainBagId || templateId == 0) return;
+
+    LONG logAmount = 0;
+    AcquireSRWLockExclusive(&g_lock);
+    if (g_bagValid) {
+        SetTemplateCountLocked(templateId, count);
+        if (g_battle.active && templateId == g_battle.freeItemId) {
+            logAmount = ConfirmPendingLocked(kResourceToken, count);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    WriteBorrowLog(logAmount);
+}
+
+void HandleRecvPacket(uint32_t opcode, const BYTE* payload, uint32_t payloadLength)
+{
+    if (g_mainBase == 0 || g_faulted != 0) return;
+    const uint32_t packet = opcode & 0xFFFF;
+    __try {
+        switch (packet) {
+        case kRoleListOpcode: {
+            AcquireSRWLockExclusive(&g_lock);
+            ResetCharacterLocked(true);
+            ReleaseSRWLockExclusive(&g_lock);
+            break;
+        }
+        case kCharacterDetailOpcode:
+            HandleCharacterDetail(payload, payloadLength);
+            break;
+        case kPropertyChangedNumberOpcode:
+            HandlePropertyChanged(payload, payloadLength);
+            break;
+        case kEnterBattlefieldOpcode:
+            HandleEnterBattlefield(payload, payloadLength);
+            break;
+        case kBattleFinishRewardOpcode:
+            AcquireSRWLockExclusive(&g_lock);
+            ClearBattleLocked();
+            ReleaseSRWLockExclusive(&g_lock);
+            break;
+        case kWeekTaskPanelOpcode:
+            HandleWeekPanel(payload, payloadLength);
+            break;
+        case kBagUpdateV2Opcode:
+            HandleBagUpdateV2(payload, payloadLength);
+            break;
+        case kItemUpdateOpcode:
+            HandleItemUpdate(payload, payloadLength);
+            break;
+        default:
+            break;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        // 例外可能發生在持有 g_lock 的區段。不可在同一執行緒重拿非遞迴 SRW lock；
+        // fail-closed 停用本模組，保留鎖給被中止的堆疊，其他功能不受影響。
+        InterlockedExchange(&g_faulted, 1);
+        InterlockedExchange(&g_enabled, 0);
+    }
+}
+
+void RequestMainBag()
+{
+    if (g_mainBase == 0 || ReadGameU32(g_mainBase + 0x230648) == 0) return;
+    const uintptr_t heroList = static_cast<uintptr_t>(
+        ReadGameU32(g_mainBase + 0x230644));
+    if (heroList == 0) return;
+    const uintptr_t firstHero = static_cast<uintptr_t>(ReadGameU32(heroList));
+    if (firstHero == 0) return;
+    BYTE payload[10] = { 0, 1 };
+    std::memcpy(payload + 2, reinterpret_cast<const void*>(firstHero), 8);
+    SendBagRequestWithEcx(static_cast<uint32_t>(firstHero), payload, sizeof(payload));
+}
+
+void PumpImpl(DWORD now)
+{
+    if (InterlockedCompareExchange(&g_enabled, 0, 0) == 0) {
+        AcquireSRWLockExclusive(&g_lock);
+        if (g_pending.active && now - g_pending.deadlineTick < 0x80000000u) {
+            g_pending = PendingBorrow{};
+        }
+        ReleaseSRWLockExclusive(&g_lock);
+        return;
+    }
+
+    bool send = false;
+    bool five = false;
+    uint32_t generation = 0;
+    AcquireSRWLockExclusive(&g_lock);
+    if (g_pending.active &&
+        static_cast<LONG>(now - g_pending.deadlineTick) >= 0) {
+        const bool wasActive = !g_pending.retired;
+        g_pending = PendingBorrow{};
+        if (wasActive && g_running) {
+            CancelRunLocked(false);
+        }
+    }
+    if (g_running && !GateValidLocked()) {
+        CancelRunLocked(true);
+    }
+    if (g_running && !g_pending.active &&
+        static_cast<LONG>(now - g_nextSendTick) >= 0) {
+        const uint32_t remaining = g_targetAllStage > g_localNowStage ?
+            g_targetAllStage - g_localNowStage : 0;
+        if (remaining == 0) {
+            CancelRunLocked(false);
+        } else if (g_freeCount > 0) {
+            const LONG amount =
+                (g_freeCount >= 5 && remaining >= 5) ? 5 : 1;
+            g_pending.active = true;
+            g_pending.retired = false;
+            g_pending.kind = kResourceFree;
+            g_pending.amount = amount;
+            g_pending.beforeCount = g_freeCount;
+            g_pending.sendTick = now;
+            g_pending.deadlineTick = now + kConfirmTimeoutMs;
+            generation = g_runGeneration;
+            send = true;
+            five = amount == 5;
+        } else if (g_freeCount == 0) {
+            if (!g_bagValid) {
+                // 主循環會補送主背包查詢；資料未到前不送借兵封包。
+            } else if (g_battle.freeItemId == 0) {
+                CancelRunLocked(false);
+            } else {
+                const LONG tokenCount = static_cast<LONG>(
+                    CountForTemplateLocked(g_battle.freeItemId));
+                if (tokenCount <= 0) {
+                    CancelRunLocked(false);
+                } else {
+                    const LONG amount =
+                        (tokenCount >= 5 && remaining >= 5) ? 5 : 1;
+                    g_pending.active = true;
+                    g_pending.retired = false;
+                    g_pending.kind = kResourceToken;
+                    g_pending.amount = amount;
+                    g_pending.beforeCount = tokenCount;
+                    g_pending.sendTick = now;
+                    g_pending.deadlineTick = now + kConfirmTimeoutMs;
+                    generation = g_runGeneration;
+                    send = true;
+                    five = amount == 5;
+                }
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+
+    if (send && generation != 0) {
+        BYTE payload[9]{};
+        SendNativePacket(
+            five ? kFiveBorrowOpcode : kSingleBorrowOpcode,
+            payload,
+            five ? sizeof(payload) : 8);
+    }
+}
+
+void Pump()
+{
+    if (g_mainBase == 0 || g_faulted != 0) return;
+    __try {
+        PumpImpl(GetGameTick());
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        InterlockedExchange(&g_faulted, 1);
+        InterlockedExchange(&g_enabled, 0);
+    }
+}
+
+void TickImpl()
+{
+    RefreshPersistentSwitch();
+    if (InterlockedCompareExchange(&g_enabled, 0, 0) == 0) return;
+
+    const DWORD now = GetGameTick();
+    bool queryWeek = false;
+    bool queryBag = false;
+    LONG country = -1;
+    uint32_t remaining = 0;
+    bool readyToLog = false;
+    bool requestEnter = false;
+    uint32_t enterFirst = 0;
+    uint32_t enterSecond = 0;
+    AcquireSRWLockExclusive(&g_lock);
+    if (g_enterAttempt.active &&
+        static_cast<LONG>(now - g_enterAttempt.deadlineTick) >= 0) {
+        MarkEnterFailureLocked(
+            g_enterAttempt.uuidFirst,
+            g_enterAttempt.uuidSecond,
+            now);
+        g_enterAttempt = EnterAttempt{};
+    }
+    if (!g_week.valid || !WeekFreshLocked(now)) {
+        if (g_running) {
+            // 執行階段以已確認的本輪進度計帳，不因查詢新鮮度到期中斷。
+        } else if (g_lastWeekQueryTick == 0 ||
+            now - g_lastWeekQueryTick >= kWeekQueryIntervalMs) {
+            g_lastWeekQueryTick = now;
+            queryWeek = true;
+        }
+    }
+    if (g_week.valid && !g_running) {
+        remaining = RemainingStageLocked();
+        country = g_country;
+        readyToLog = IsCountryNameSupported(country) &&
+            InterlockedCompareExchange(&g_settingsLogged, 0, 0) == 0;
+    }
+    if (!g_running && g_battle.active && GateValidLocked() &&
+        g_freeCount == 0 && g_battle.freeItemId != 0 && !g_bagValid) {
+        queryBag = true;
+    }
+    if (!g_running && !queryWeek && WeekFreshLocked(now) &&
+        g_week.nowStage < g_week.allStage && !g_pending.active &&
+        !g_enterAttempt.active) {
+        if (g_battle.active && GateValidLocked()) {
+            g_running = true;
+            ++g_runGeneration;
+            g_localNowStage = g_week.nowStage;
+            g_targetAllStage = g_week.allStage;
+            g_nextSendTick = now;
+        } else if (g_freeCount >= 0 && !OtherBattleViewControlActive() &&
+            ChooseEnterCandidateLocked(now, enterFirst, enterSecond)) {
+            g_enterAttempt.active = true;
+            g_enterAttempt.uuidFirst = enterFirst;
+            g_enterAttempt.uuidSecond = enterSecond;
+            g_enterAttempt.deadlineTick = now + kEnterBattlefieldTimeoutMs;
+            requestEnter = true;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+
+    if (queryWeek) {
+        SendNativePacket(kWeekTaskQueryOpcode, nullptr, 0);
+    }
+    if (readyToLog &&
+        InterlockedCompareExchange(&g_settingsLogged, 1, 0) == 0) {
+        WriteSettingsLog(country, remaining);
+    }
+    if (queryBag) {
+        RequestMainBag();
+    }
+    if (requestEnter) {
+        BYTE payload[8]{};
+        StoreBe32(payload, enterFirst);
+        StoreBe32(payload + 4, enterSecond);
+        SendNativePacket(kEnterBattlefieldRequestOpcode, payload, sizeof(payload));
+    }
+}
+
+void Tick()
+{
+    if (g_mainBase == 0 || g_faulted != 0) return;
+    __try {
+        TickImpl();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        InterlockedExchange(&g_faulted, 1);
+        InterlockedExchange(&g_enabled, 0);
+    }
 }
 
 }
@@ -10237,6 +12804,7 @@ __declspec(noinline) void __stdcall IndependentTimerTick(void* owner)
     HuanJing::Tick();
     AutoOpenBox::ConfirmTick();
     NativeOptimization::Tick(g_mainBase);
+    BarbarianBorrow::Pump();
 
     if (SetTimer(hwnd, kIndependentTimerId, IndependentTimerInterval(), nullptr) != 0) {
         g_independentTimerHwnd = hwnd;
@@ -10273,9 +12841,11 @@ bool BuildMainCode(uintptr_t base, CodeBuffer& code)
         AppendRel32Instruction(code, 0xE8, reinterpret_cast<uintptr_t>(&AutoExpBook::Tick)) &&
         AppendRel32Instruction(code, 0xE8, reinterpret_cast<uintptr_t>(&AutoOpenBox::Tick)) &&
         AppendRel32Instruction(code, 0xE8, reinterpret_cast<uintptr_t>(&CountryDonate::Tick)) &&
+        AppendRel32Instruction(code, 0xE8, reinterpret_cast<uintptr_t>(&SupremeWash::Tick)) &&
         AppendRel32Instruction(code, 0xE8, reinterpret_cast<uintptr_t>(&CountryTransport::Tick)) &&
         AppendRel32Instruction(code, 0xE8, reinterpret_cast<uintptr_t>(&SecretTreasure::Tick)) &&
         AppendRel32Instruction(code, 0xE8, reinterpret_cast<uintptr_t>(&AutoHighestRole::OnMainCycle)) &&
+        AppendRel32Instruction(code, 0xE8, reinterpret_cast<uintptr_t>(&BarbarianBorrow::Tick)) &&
         AppendRel32Instruction(code, 0xE8, reinterpret_cast<uintptr_t>(&DashTick)) &&
         AppendPopad(code) &&
         AppendByte(code, 0x9D) &&
@@ -10495,6 +13065,7 @@ constexpr UINT kRushCheckboxId = 0x7B01;
 constexpr UINT kRetreatCheckboxId = 0x7B02;
 constexpr UINT kSlowLureCheckboxId = 0x7B03;
 constexpr UINT kCloseAutoCheckboxId = 0x7B04;
+constexpr UINT kBarbarianBorrowCheckboxId = 0x7B13;
 constexpr UINT kPrivateMessage = 0x87B1;
 constexpr UINT kTimerId = 0x87B3;
 
@@ -10504,6 +13075,7 @@ volatile LONG g_writeFailures = 0;
 volatile LONG g_defaultCreateHits = 0;
 volatile LONG g_slowLureKeyReady = 0;
 volatile LONG g_closeAutoKeyReady = 0;
+volatile LONG g_barbarianBorrowKeyReady = 0;
 HWND g_settingsHwnd = nullptr;
 HWND g_parentHwnd = nullptr;
 HWND g_lureAnchorHwnd = nullptr;
@@ -10512,6 +13084,7 @@ HWND g_rushCheckboxHwnd = nullptr;
 HWND g_retreatCheckboxHwnd = nullptr;
 HWND g_slowLureCheckboxHwnd = nullptr;
 HWND g_closeAutoCheckboxHwnd = nullptr;
+HWND g_barbarianBorrowCheckboxHwnd = nullptr;
 WNDPROC g_oldProc = nullptr;
 int g_rushX = 0;
 int g_y = 0;
@@ -10526,6 +13099,7 @@ const wchar_t kRushText[] = L"\x7A81\x9032";
 const wchar_t kRetreatText[] = L"\x64A4\x9000";
 const wchar_t kSlowLureText[] = L"\x6162\x7A81\x9032";
 const wchar_t kCloseAutoText[] = L"\x95DC\x81EA\x52D5";
+const wchar_t kBarbarianBorrowText[] = L"\u883B\u5340\u501F\u5175";
 
 bool TryGetConfigPath(const wchar_t** pathOut)
 {
@@ -10655,10 +13229,32 @@ void EnsureCloseAutoKeyReady()
     InterlockedExchange(&g_closeAutoKeyReady, 1);
 }
 
+void EnsureBarbarianBorrowKeyReady()
+{
+    if (g_barbarianBorrowKeyReady != 0) {
+        return;
+    }
+    if (!EnsureSwitchKey(BarbarianBorrow::kConfigKey, 0)) {
+        return;
+    }
+    const wchar_t* path = nullptr;
+    if (!TryGetConfigPath(&path)) {
+        return;
+    }
+    const LONG value = GetPrivateProfileIntW(
+        AutoLureDash::kConfigSection,
+        BarbarianBorrow::kConfigKey,
+        0,
+        path) != 0 ? 1 : 0;
+    BarbarianBorrow::SetEnabled(value);
+    InterlockedExchange(&g_barbarianBorrowKeyReady, 1);
+}
+
 void ApplyButtonStates()
 {
     EnsureSlowLureKeyReady();
     EnsureCloseAutoKeyReady();
+    EnsureBarbarianBorrowKeyReady();
 
     const bool rushAllowed = LauncherGate::GetRushPermission() == 2;
     if (!rushAllowed) {
@@ -10704,6 +13300,14 @@ void ApplyButtonStates()
             AutoBattleOff::g_enabled != 0 ? BST_CHECKED : BST_UNCHECKED,
             0);
         EnableWindow(g_closeAutoCheckboxHwnd, rushAllowed);
+    }
+    if (g_barbarianBorrowCheckboxHwnd && IsWindow(g_barbarianBorrowCheckboxHwnd)) {
+        SendMessageW(
+            g_barbarianBorrowCheckboxHwnd,
+            BM_SETCHECK,
+            BarbarianBorrow::g_enabled != 0 ? BST_CHECKED : BST_UNCHECKED,
+            0);
+        EnableWindow(g_barbarianBorrowCheckboxHwnd, TRUE);
     }
 }
 
@@ -10765,6 +13369,15 @@ void SyncSwitchFromButton(UINT controlId)
         if (PersistSwitch(AutoBattleOff::kConfigKey, value)) {
             InterlockedExchange(&g_closeAutoKeyReady, 1);
         }
+    } else if (controlId == kBarbarianBorrowCheckboxId &&
+               g_barbarianBorrowCheckboxHwnd &&
+               IsWindow(g_barbarianBorrowCheckboxHwnd)) {
+        const LONG value = SendMessageW(
+            g_barbarianBorrowCheckboxHwnd, BM_GETCHECK, 0, 0) != 0 ? 1 : 0;
+        BarbarianBorrow::SetEnabled(value);
+        if (PersistSwitch(BarbarianBorrow::kConfigKey, value)) {
+            InterlockedExchange(&g_barbarianBorrowKeyReady, 1);
+        }
     }
 }
 
@@ -10773,7 +13386,8 @@ LRESULT CALLBACK ParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
     if (message == WM_COMMAND) {
         const UINT controlId = LOWORD(wParam);
         if ((controlId == kRushCheckboxId || controlId == kRetreatCheckboxId ||
-             controlId == kSlowLureCheckboxId || controlId == kCloseAutoCheckboxId) &&
+             controlId == kSlowLureCheckboxId || controlId == kCloseAutoCheckboxId ||
+             controlId == kBarbarianBorrowCheckboxId) &&
             HIWORD(wParam) == BN_CLICKED) {
             SyncSwitchFromButton(controlId);
         }
@@ -10789,6 +13403,7 @@ LRESULT CALLBACK ParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
         EnsureSwitchKey(AutoLureDash::kFallbackKey, 0);
         EnsureSlowLureKeyReady();
         EnsureCloseAutoKeyReady();
+        EnsureBarbarianBorrowKeyReady();
         if (!g_rushCheckboxHwnd) {
             g_rushCheckboxHwnd = CreateWindowExW(
                 0,
@@ -10849,6 +13464,21 @@ LRESULT CALLBACK ParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
                 nullptr,
                 nullptr);
         }
+        if (!g_barbarianBorrowCheckboxHwnd) {
+            g_barbarianBorrowCheckboxHwnd = CreateWindowExW(
+                0,
+                L"Button",
+                kBarbarianBorrowText,
+                0x50018003,
+                g_rushX + (g_w + 6) * 2,
+                g_killBoxY,
+                g_w,
+                g_h,
+                g_parentHwnd,
+                reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kBarbarianBorrowCheckboxId)),
+                nullptr,
+                nullptr);
+        }
 
         HFONT font = reinterpret_cast<HFONT>(SendMessageW(g_lureAnchorHwnd, WM_GETFONT, 0, 0));
         if (font) {
@@ -10864,6 +13494,13 @@ LRESULT CALLBACK ParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
             if (g_closeAutoCheckboxHwnd) {
                 SendMessageW(g_closeAutoCheckboxHwnd, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
             }
+            if (g_barbarianBorrowCheckboxHwnd) {
+                SendMessageW(
+                    g_barbarianBorrowCheckboxHwnd,
+                    WM_SETFONT,
+                    reinterpret_cast<WPARAM>(font),
+                    TRUE);
+            }
         }
 
         ApplyButtonStates();
@@ -10878,6 +13515,9 @@ LRESULT CALLBACK ParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
         }
         if (g_closeAutoCheckboxHwnd) {
             ShowWindow(g_closeAutoCheckboxHwnd, SW_SHOW);
+        }
+        if (g_barbarianBorrowCheckboxHwnd) {
+            ShowWindow(g_barbarianBorrowCheckboxHwnd, SW_SHOW);
         }
         SetTimer(g_parentHwnd, kTimerId, 1000, nullptr);
         return 1;
@@ -14130,6 +16770,10 @@ LRESULT CALLBACK ParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
         return g_oldProc ? CallWindowProcW(g_oldProc, hwnd, message, wParam, lParam)
                          : DefWindowProcW(hwnd, message, wParam, lParam);
     }
+    if (message == WM_COMMAND && SupremeWash::HandleUiCommand(wParam)) {
+        return g_oldProc ? CallWindowProcW(g_oldProc, hwnd, message, wParam, lParam)
+                         : DefWindowProcW(hwnd, message, wParam, lParam);
+    }
 
     if (message == WM_TIMER && wParam == kTimerId) {
         RefreshPersistentSwitches();
@@ -14137,6 +16781,7 @@ LRESULT CALLBACK ParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
         SecretTreasure::RefreshPersistentSwitch();
         AutoOpenBox::RefreshPersistentSwitch();
         CountryDonate::RefreshPersistentSwitch();
+        SupremeWash::RefreshPersistentSwitch();
         SyncSwitch();
         return 1;
     }
@@ -14157,6 +16802,7 @@ LRESULT CALLBACK ParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
             SecretTreasure::RefreshPersistentSwitch();
             AutoOpenBox::RefreshPersistentSwitch();
             CountryDonate::RefreshPersistentSwitch();
+            SupremeWash::RefreshPersistentSwitch();
             if (!g_checkboxHwnd) {
                 g_checkboxHwnd = CreateWindowExW(
                     0,
@@ -14353,6 +16999,12 @@ LRESULT CALLBACK ParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
                 g_y + (g_h * 3),
                 g_w,
                 g_h);
+            SupremeWash::EnsureCheckbox(
+                g_parentHwnd,
+                g_x - g_w - 6,
+                g_y + (g_h * 4),
+                g_w,
+                g_h);
 
             if (g_checkboxHwnd) {
                 HFONT font = reinterpret_cast<HFONT>(SendMessageW(g_weeklyHwnd, WM_GETFONT, 0, 0));
@@ -14397,6 +17049,7 @@ LRESULT CALLBACK ParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
                     SecretTreasure::SetCheckboxFont(font);
                     AutoOpenBox::SetCheckboxFont(font);
                     CountryDonate::SetCheckboxFont(font);
+                    SupremeWash::SetCheckboxFont(font);
                 }
                 ShowWindow(g_checkboxHwnd, SW_SHOW);
                 if (g_battleTokenCheckboxHwnd) {
@@ -14472,6 +17125,7 @@ LRESULT CALLBACK ParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
                 SecretTreasure::ShowCheckbox();
                 AutoOpenBox::ShowCheckbox();
                 CountryDonate::ShowCheckbox();
+                SupremeWash::ShowCheckbox();
                 SetTimer(g_parentHwnd, kTimerId, 1000, nullptr);
                 SendMessageW(g_checkboxHwnd, BM_SETCHECK, g_switch != 0 ? BST_CHECKED : BST_UNCHECKED, 0);
                 SyncSwitch();
@@ -14495,6 +17149,7 @@ LRESULT CALLBACK ParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
             SecretTreasure::PersistSwitch(SecretTreasure::g_uiSwitch);
             AutoOpenBox::PersistSwitch(AutoOpenBox::g_uiSwitch);
             CountryDonate::PersistSwitch(CountryDonate::g_uiSwitch);
+            SupremeWash::PersistSwitch(SupremeWash::g_uiSwitch);
             KillTimer(g_parentHwnd, kTimerId);
             if (g_checkboxHwnd && IsWindow(g_checkboxHwnd)) {
                 DestroyWindow(g_checkboxHwnd);
@@ -14533,6 +17188,7 @@ LRESULT CALLBACK ParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
             SecretTreasure::DestroyCheckbox();
             AutoOpenBox::DestroyCheckbox();
             CountryDonate::DestroyCheckbox();
+            SupremeWash::DestroyCheckbox();
             g_checkboxHwnd = nullptr;
             g_battleTokenCheckboxHwnd = nullptr;
             g_zhaoXianNaKeCheckboxHwnd = nullptr;
@@ -14775,6 +17431,7 @@ DWORD WINAPI SetupThread(LPVOID)
             LoadSupremeVoteSwitch();
         }
         CountryDonate::RefreshPersistentSwitch();
+        SupremeWash::RefreshPersistentSwitch();
         if (FindAndInstall()) {
             return 0;
         }
@@ -21332,12 +23989,14 @@ __declspec(noinline) void __stdcall DispatchHook(uint32_t opcode, const BYTE* pa
     }
 
     ::AutoOpenRecvDispatch(opcode);
+    BarbarianBorrow::HandleRecvPacket(opcode, payload, payloadLength);
     WorldTransition::HandleRecvPacket(opcode);
     BloodBattleStatus::HandleRecvPacket(opcode, payload, payloadLength);
     NativeWash::HandleRecvPacket(opcode, payload, payloadLength);
     AutoExpBook::HandleRecvPacket(opcode, payload, payloadLength);
     AutoOpenBox::HandleRecvPacket(opcode, payload, payloadLength);
     CountryDonate::HandleRecvPacket(opcode, payload, payloadLength);
+    SupremeWash::HandleRecvPacket(opcode, payload, payloadLength);
     ShenBingPu::HandleRecvPacket(opcode, payload, payloadLength);
     WorldCityBattle::HandleRecvPacket(opcode, payload, payloadLength);
     DailySign::HandleRecvPacket(opcode, payload, payloadLength);
