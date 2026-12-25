@@ -9095,6 +9095,32 @@ UINT g_statusMessage = 0;
 uint32_t g_rosterHash = 0;
 uint32_t g_requestCursor = 0;
 bool g_bag1Requested = false;
+volatile LONG g_trackingPaused = 0;
+
+constexpr uintptr_t kMainAutomationSwitchOffset = 0x230284;
+
+bool IsMainAutomationActive()
+{
+    return g_mainBase != 0 &&
+        ReadGameU32(g_mainBase + kMainAutomationSwitchOffset) != 0;
+}
+
+void PauseBackgroundTracking()
+{
+    InterlockedExchange(&g_pendingPhase, kPendingIdle);
+    InterlockedExchange(&g_pendingDeadline, 0);
+    InterlockedExchange(&g_scanActive, 0);
+    InterlockedExchange(&g_scanResultReady, 0);
+    InterlockedExchange(&g_lastKnownStatusFlags, 0);
+    InterlockedExchange(&g_nextScanTick, 0);
+    InterlockedExchange(&g_washInfoValid, 0);
+    InterlockedExchange(&g_lastWashInfoResponseTick, 0);
+    InterlockedExchange(&g_lastWashInfoRequestTick, 0);
+    InterlockedExchange(&g_cooldownUntil, 0);
+    g_requestCursor = 0;
+    g_bag1Requested = false;
+    g_rosterHash = 0;
+}
 
 bool IsWashShape(uint8_t canEnhance, uint16_t rarity, uint16_t specCount)
 {
@@ -9487,6 +9513,15 @@ void HandleConsumeCost(const BYTE* payload, uint32_t payloadLength)
 
 void HandleRecvPacket(uint32_t opcode, const BYTE* payload, uint32_t payloadLength)
 {
+    if (!IsMainAutomationActive()) {
+        if (InterlockedCompareExchange(&g_trackingPaused, 1, 0) == 0) {
+            PauseBackgroundTracking();
+        }
+        return;
+    }
+    if (InterlockedCompareExchange(&g_trackingPaused, 0, 0) != 0) {
+        return;
+    }
     if (InterlockedCompareExchange(&g_enabled, 0, 0) == 0 &&
         InterlockedCompareExchange(&g_pendingPhase, 0, 0) == kPendingIdle &&
         g_mainBase &&
@@ -9783,11 +9818,21 @@ uint32_t CurrentStatusFlags()
 
     const bool hasWashableEquipment = freeCandidate || supremeCandidate;
     uint32_t flags = kStatusKnown;
+    if (bagFull) flags |= kStatusBagFull;
     if (!hasWashableEquipment && allAttributes16) {
         flags |= kStatusCannotWash;
-        if (bagFull) flags |= kStatusBagFull;
     }
     return flags;
+}
+
+bool IsMainBagFull()
+{
+    AcquireSRWLockShared(&g_snapshotLock);
+    const bool full = g_bag1.complete &&
+        g_bag1.capacity != 0 &&
+        g_bag1.occupied >= g_bag1.capacity;
+    ReleaseSRWLockShared(&g_snapshotLock);
+    return full;
 }
 
 void DrainPendingLog()
@@ -9828,6 +9873,14 @@ void Tick()
     ResolveLauncherHwnd();
     DrainPendingLog();
     if (!g_mainBase) return;
+    if (!IsMainAutomationActive()) {
+        if (InterlockedCompareExchange(&g_trackingPaused, 1, 0) == 0) {
+            PauseBackgroundTracking();
+        }
+        ReportStatus(0);
+        return;
+    }
+    InterlockedExchange(&g_trackingPaused, 0);
     const DWORD now = GetTickCount();
 
     const LONG phase = InterlockedCompareExchange(&g_pendingPhase, 0, 0);
@@ -20085,6 +20138,10 @@ void TickDecompose(DWORD now)
 
 bool TryOpenOneChest()
 {
+    if (SupremeWash::IsMainBagFull()) {
+        return false;
+    }
+
     const uint32_t itemArray =
         ReadGameU32(g_mainBase + kItemArrayOffset);
     const uint32_t itemCount =
