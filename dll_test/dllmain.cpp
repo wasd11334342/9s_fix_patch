@@ -4846,6 +4846,209 @@ void HandleRecvPacket(uint32_t opcode, const BYTE* payload, uint32_t payloadLeng
 bool IsFighting(uint32_t cityId, bool& known);
 }
 
+namespace BloodBattleStatus
+{
+void HandleRecvPacket(uint32_t opcode, const BYTE* payload, uint32_t payloadLength);
+bool IsActive();
+}
+
+namespace BloodBattleStatus
+{
+
+constexpr uint32_t kAutoHangupPanelInfoOpcode = 0x2E1F;
+constexpr uint32_t kHangupStateOpcode = 0x2E20;
+constexpr BYTE kAutoAssistHangupActive = 3;
+
+volatile LONG g_bloodBattleActive = 0;
+volatile LONG g_panelPackets = 0;
+volatile LONG g_statePackets = 0;
+volatile LONG g_panelClosedHits = 0;
+volatile LONG g_stateActiveHits = 0;
+volatile LONG g_stateClearHits = 0;
+volatile LONG g_activationCount = 0;
+volatile LONG g_clearCount = 0;
+
+struct Reader
+{
+    const BYTE* cursor = nullptr;
+    const BYTE* end = nullptr;
+
+    bool CanRead(size_t length) const
+    {
+        return cursor && end && cursor <= end &&
+            length <= static_cast<size_t>(end - cursor);
+    }
+
+    bool ReadByte(BYTE& value)
+    {
+        if (!CanRead(1)) return false;
+        value = *cursor++;
+        return true;
+    }
+
+    bool ReadU16(uint16_t& value)
+    {
+        if (!CanRead(2)) return false;
+        value = ReadBe16Unaligned(cursor);
+        cursor += 2;
+        return true;
+    }
+
+    bool ReadU32(uint32_t& value)
+    {
+        if (!CanRead(4)) return false;
+        value = ReadBe32Unaligned(cursor);
+        cursor += 4;
+        return true;
+    }
+
+    bool ReadUtf(const BYTE*& text, uint16_t& length)
+    {
+        if (!ReadU16(length) || length > static_cast<size_t>(end - cursor)) {
+            return false;
+        }
+        text = cursor;
+        cursor += length;
+        return true;
+    }
+
+    bool SkipUtf()
+    {
+        const BYTE* text = nullptr;
+        uint16_t length = 0;
+        return ReadUtf(text, length);
+    }
+};
+
+void SetActive(bool active)
+{
+    const LONG next = active ? 1 : 0;
+    const LONG previous = InterlockedExchange(&g_bloodBattleActive, next);
+    if (active) {
+        InterlockedIncrement(&g_activationCount);
+    } else if (previous != 0) {
+        InterlockedIncrement(&g_clearCount);
+    }
+}
+
+bool TryReadBoolean(
+    const BYTE* json,
+    uint16_t length,
+    const char* key,
+    bool& value)
+{
+    const size_t keyLength = std::strlen(key);
+    if (!json || keyLength == 0 || keyLength > length) {
+        return false;
+    }
+
+    for (size_t i = 0; i + keyLength <= length; ++i) {
+        if (std::memcmp(json + i, key, keyLength) != 0) {
+            continue;
+        }
+
+        size_t cursor = i + keyLength;
+        while (cursor < length &&
+               (json[cursor] == ' ' || json[cursor] == '\t' ||
+                json[cursor] == '\r' || json[cursor] == '\n')) {
+            ++cursor;
+        }
+        if (cursor >= length || json[cursor] != ':') {
+            continue;
+        }
+        ++cursor;
+        while (cursor < length &&
+               (json[cursor] == ' ' || json[cursor] == '\t' ||
+                json[cursor] == '\r' || json[cursor] == '\n')) {
+            ++cursor;
+        }
+        if (cursor + 5 <= length &&
+            std::memcmp(json + cursor, "false", 5) == 0) {
+            value = false;
+            return true;
+        }
+        if (cursor + 4 <= length &&
+            std::memcmp(json + cursor, "true", 4) == 0) {
+            value = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+void HandleAutoHangupPanelInfo(const BYTE* payload, uint32_t payloadLength)
+{
+    InterlockedIncrement(&g_panelPackets);
+    Reader reader{ payload, payload + payloadLength };
+    uint32_t ignoredU32 = 0;
+    uint16_t listCount = 0;
+    BYTE ignoredByte = 0;
+    if (!reader.ReadU32(ignoredU32) ||
+        !reader.ReadByte(ignoredByte) ||
+        !reader.ReadByte(ignoredByte) ||
+        !reader.ReadU32(ignoredU32) ||
+        !reader.ReadU16(listCount) ||
+        listCount > 64) {
+        return;
+    }
+    for (uint16_t i = 0; i < listCount; ++i) {
+        if (!reader.ReadU32(ignoredU32)) {
+            return;
+        }
+    }
+    if (!reader.SkipUtf() ||
+        !reader.ReadU32(ignoredU32) ||
+        !reader.ReadByte(ignoredByte)) {
+        return;
+    }
+
+    const BYTE* json = nullptr;
+    uint16_t jsonLength = 0;
+    if (!reader.ReadUtf(json, jsonLength)) {
+        return;
+    }
+
+    bool isOpen = true;
+    if (TryReadBoolean(json, jsonLength, "\"isOpen\"", isOpen) && !isOpen) {
+        InterlockedIncrement(&g_panelClosedHits);
+        SetActive(true);
+    }
+}
+
+void HandleRecvPacket(
+    uint32_t opcode,
+    const BYTE* payload,
+    uint32_t payloadLength)
+{
+    if (!payload || payloadLength == 0) {
+        return;
+    }
+
+    const uint32_t normalized = opcode & 0xFFFF;
+    if (normalized == kHangupStateOpcode) {
+        InterlockedIncrement(&g_statePackets);
+        if (payload[0] == kAutoAssistHangupActive) {
+            InterlockedIncrement(&g_stateActiveHits);
+            SetActive(true);
+        } else {
+            InterlockedIncrement(&g_stateClearHits);
+            SetActive(false);
+        }
+        return;
+    }
+
+    if (normalized == kAutoHangupPanelInfoOpcode) {
+        HandleAutoHangupPanelInfo(payload, payloadLength);
+    }
+}
+
+bool IsActive()
+{
+    return InterlockedCompareExchange(&g_bloodBattleActive, 0, 0) != 0;
+}
+
+}
+
 namespace AutoLureDash
 {
 constexpr bool kEnableDashDiagLog = false;
@@ -4924,6 +5127,7 @@ const wchar_t kLogLureOnFallbackOn[] = {
 
 bool BuildMainCode(uintptr_t base, CodeBuffer& code);
 bool BuildGuardCode(uintptr_t base, CodeBuffer& code);
+bool BuildAutoWorldWarGuardCode(uintptr_t base, CodeBuffer& code);
 bool BuildTimerDispatchCode(uintptr_t base, CodeBuffer& code);
 bool BuildTimerCode(uintptr_t base, CodeBuffer& code);
 bool BuildConfigCode(uintptr_t base, CodeBuffer& code);
@@ -4960,9 +5164,6 @@ volatile LONG g_allowedRoom = 0;
 volatile LONG g_maxRoom = 0;
 volatile LONG g_blockRoom = 0;
 volatile LONG g_blockSlot = 0;
-volatile LONG g_fastRoom = 0;
-volatile LONG g_fastSlot = 0;
-volatile LONG g_fastSent = 0;
 volatile LONG g_lastCurrent = -1;
 volatile LONG g_lastMax = -1;
 volatile LONG g_lastAllowed = -1;
@@ -5131,6 +5332,7 @@ const JumpPatch kJumpPatches[] = {
     { "LGF 3970 guard", 0x4AC90, 6, 128, LgfGuard::Build3970Code },
     { "AutoLure dash main", 0x351F0, 6, 128, AutoLureDash::BuildMainCode },
     { "AutoLure dash guard", 0x3B7A0, 6, 128, AutoLureDash::BuildGuardCode },
+    { "AutoWorldWar blood guard", 0x3AA60, 9, 96, AutoLureDash::BuildAutoWorldWarGuardCode },
     { "AutoLure dash timer dispatch", 0x40320, 5, 128, AutoLureDash::BuildTimerDispatchCode },
     { "AutoLure dash timer bootstrap", 0x403A3, 12, 128, AutoLureDash::BuildTimerCode },
     { "AutoLure dash config", 0x4B79B, 7, 160, AutoLureDash::BuildConfigCode },
@@ -9877,6 +10079,13 @@ void SendCurrentPhase()
 
 void DashTickImpl()
 {
+    if (BloodBattleStatus::IsActive()) {
+        ResetDashState();
+        InterlockedExchange(&g_originalNextTick, 0);
+        InterlockedExchange(&g_action, 0);
+        return;
+    }
+
     StateFix();
     InterlockedExchange(&g_action, 0);
     if (!RushPermissionAllowed()) {
@@ -10091,6 +10300,23 @@ bool BuildGuardCode(uintptr_t base, CodeBuffer& code)
         AppendByte(code, 0xC3) &&
         AppendFunctionPrologueWithStack(code, 0x0C) &&
         AppendRel32Instruction(code, 0xE9, base + 0x3B7A6);
+}
+
+bool BuildAutoWorldWarGuardCode(uintptr_t base, CodeBuffer& code)
+{
+    const uint32_t active = static_cast<uint32_t>(
+        reinterpret_cast<uintptr_t>(&BloodBattleStatus::g_bloodBattleActive));
+    return AppendCmpDwordAbsImm8(code, active, 0) &&
+        AppendJeShort(code, 6) &&
+        AppendByte(code, 0xB8) &&
+        AppendU32(code, 7000) &&
+        AppendByte(code, 0xC3) &&
+        AppendByte(code, 0x55) &&
+        AppendByte(code, 0x8B) && AppendByte(code, 0xEC) &&
+        AppendByte(code, 0x81) && AppendByte(code, 0xEC) &&
+        AppendByte(code, 0x44) && AppendByte(code, 0x08) &&
+        AppendByte(code, 0x00) && AppendByte(code, 0x00) &&
+        AppendRel32Instruction(code, 0xE9, base + 0x3AA69);
 }
 
 bool BuildTimerDispatchCode(uintptr_t base, CodeBuffer& code)
@@ -10863,14 +11089,6 @@ __declspec(noinline) void __stdcall MainHook()
     }
 
     CalcLevelMax();
-    if (g_fastSent != 0) {
-        const LONG currentRoom = static_cast<LONG>(ReadGameU32(g_mainBase + 0x230970));
-        if (currentRoom >= g_fastRoom) {
-            InterlockedExchange(&g_fastSent, 0);
-            InterlockedExchange(&g_fastRoom, 0);
-            InterlockedExchange(&g_fastSlot, 0);
-        }
-    }
 
     const LONG current = static_cast<LONG>(ReadGameU32(g_mainBase + 0x230970));
     const LONG maxRoom = g_maxRoom;
@@ -10900,22 +11118,14 @@ __declspec(noinline) void __stdcall Slot396FHook(uint32_t slot, uintptr_t roomEn
 
     *reinterpret_cast<volatile uint32_t*>(roomEntry + 0x18) = slot;
     const uint32_t room = ReadGameU32(roomEntry + 0x04);
-    InterlockedExchange(&g_fastSlot, static_cast<LONG>(slot));
-    InterlockedExchange(&g_fastRoom, static_cast<LONG>(room));
 
     if (g_enabled == 0 || ReadGameU32(g_mainBase + 0x23033C) == 0) {
         return;
     }
 
-    if (g_fastSent == 0) {
-        CalcLevelMax();
-        if (static_cast<LONG>(room) <= g_maxRoom) {
-            InterlockedExchange(&g_fastSent, 1);
-            Send3970(room, slot);
-        }
-    }
-
-    if (g_fastSent != 0) {
+    CalcLevelMax();
+    if (static_cast<LONG>(room) <= g_maxRoom) {
+        Send3970(room, slot);
         *reinterpret_cast<volatile uint32_t*>(roomEntry + 0x18) = 0;
         *reinterpret_cast<volatile uint32_t*>(roomEntry) = 1;
     }
@@ -15322,22 +15532,19 @@ void HandleRecord(const BYTE* payload, uint32_t payloadLength)
         return;
     }
 
-    bool ownRecord = false;
+    const bool hasRecord = count != 0;
     for (uint16_t i = 0; i < count; ++i) {
         const BYTE* text = nullptr;
         uint16_t length = 0;
         if (!reader.ReadUtf(text, length)) {
             return;
         }
-        if (!ownRecord && ContainsOwnName(text, length)) {
-            ownRecord = true;
-        }
     }
     if (!reader.SkipUtf()) {
         return;
     }
 
-    if (ownRecord) {
+    if (hasRecord) {
         InterlockedExchange(
             &g_pendingLog,
             state == kWaitingRecordAfterDonate ? kDonationSuccessLog : kExistingRecordLog);
@@ -16444,6 +16651,8 @@ const wchar_t* const kTargetNames[] = {
     L"\x6230\x9B42-\x4E01\x96A8\x6A5F\x5BF6\x7BB1",
     L"\x6230\x9B42-\x620A\x96A8\x6A5F\x5BF6\x7BB1",
     L"\x6230\x9B42-\x5DF1\x96A8\x6A5F\x5BF6\x7BB1",
+    L"3\x7D1A\x4E94\x884C\x77F3",
+    L"\x5F37\x5316\x798F\x888B",
 };
 
 volatile LONG g_uiSwitch = 0;
@@ -21124,6 +21333,7 @@ __declspec(noinline) void __stdcall DispatchHook(uint32_t opcode, const BYTE* pa
 
     ::AutoOpenRecvDispatch(opcode);
     WorldTransition::HandleRecvPacket(opcode);
+    BloodBattleStatus::HandleRecvPacket(opcode, payload, payloadLength);
     NativeWash::HandleRecvPacket(opcode, payload, payloadLength);
     AutoExpBook::HandleRecvPacket(opcode, payload, payloadLength);
     AutoOpenBox::HandleRecvPacket(opcode, payload, payloadLength);
@@ -21591,6 +21801,7 @@ DWORD WINAPI MainThread(LPVOID)
     const bool fastDailyBattleOk = IsJumpPatchApplied(jumpResults, kJumpPatchCount, "Fast Daily Battle");
     const bool autoLureDashOk = IsJumpPatchApplied(jumpResults, kJumpPatchCount, "AutoLure dash main") &&
         IsJumpPatchApplied(jumpResults, kJumpPatchCount, "AutoLure dash guard") &&
+        IsJumpPatchApplied(jumpResults, kJumpPatchCount, "AutoWorldWar blood guard") &&
         IsJumpPatchApplied(jumpResults, kJumpPatchCount, "AutoLure dash timer dispatch") &&
         IsJumpPatchApplied(jumpResults, kJumpPatchCount, "AutoLure dash timer bootstrap") &&
         IsJumpPatchApplied(jumpResults, kJumpPatchCount, "AutoLure dash config") &&
