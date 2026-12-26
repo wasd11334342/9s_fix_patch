@@ -5179,6 +5179,9 @@ volatile LONG g_allowedRoom = 0;
 volatile LONG g_maxRoom = 0;
 volatile LONG g_blockRoom = 0;
 volatile LONG g_blockSlot = 0;
+volatile LONG g_fastRoom = 0;
+volatile LONG g_fastSlot = 0;
+volatile LONG g_fastSent = 0;
 volatile LONG g_lastCurrent = -1;
 volatile LONG g_lastMax = -1;
 volatile LONG g_lastAllowed = -1;
@@ -9072,6 +9075,7 @@ volatile LONG g_washInfoValid = 0;
 volatile LONG g_lastWashInfoResponseTick = 0;
 volatile LONG g_freeCount = 0;
 volatile LONG g_tokenCount = 0;
+volatile LONG g_reservedTokens = 0;
 volatile LONG g_lastWashInfoRequestTick = 0;
 volatile LONG g_pendingPhase = kPendingIdle;
 volatile LONG g_pendingDeadline = 0;
@@ -9105,6 +9109,45 @@ bool IsMainAutomationActive()
 {
     return g_mainBase != 0 &&
         ReadGameU32(g_mainBase + kMainAutomationSwitchOffset) != 0;
+}
+
+LONG EffectiveTokenCount()
+{
+    const LONG reported = InterlockedCompareExchange(&g_tokenCount, 0, 0);
+    const LONG reserved = InterlockedCompareExchange(&g_reservedTokens, 0, 0);
+    return reported > reserved ? reported - reserved : 0;
+}
+
+bool TryReserveWashToken()
+{
+    const LONG reported = InterlockedCompareExchange(&g_tokenCount, 0, 0);
+    for (;;) {
+        const LONG current = InterlockedCompareExchange(&g_reservedTokens, 0, 0);
+        if (reported - current < static_cast<LONG>(kMinimumTokens)) {
+            return false;
+        }
+        if (InterlockedCompareExchange(&g_reservedTokens, current + 1, current) == current) {
+            return true;
+        }
+    }
+}
+
+void ReleaseReservedWashToken(LONG count)
+{
+    for (;;) {
+        const LONG current = InterlockedCompareExchange(&g_reservedTokens, 0, 0);
+        const LONG next = current > count ? current - count : 0;
+        if (InterlockedCompareExchange(&g_reservedTokens, next, current) == current) {
+            return;
+        }
+    }
+}
+
+bool CanFinishReservedWash()
+{
+    const LONG reserved = InterlockedCompareExchange(&g_reservedTokens, 0, 0);
+    return reserved > 0 &&
+        EffectiveTokenCount() + 1 >= static_cast<LONG>(kMinimumTokens);
 }
 
 void PauseBackgroundTracking()
@@ -9430,6 +9473,10 @@ void HandleWashUpdate(const BYTE* payload, uint32_t payloadLength)
         return;
     }
 
+    const LONG previousTokenCount = InterlockedCompareExchange(&g_tokenCount, 0, 0);
+    if (tokenCount < static_cast<uint32_t>(previousTokenCount)) {
+        ReleaseReservedWashToken(previousTokenCount - static_cast<LONG>(tokenCount));
+    }
     InterlockedExchange(
         &g_tokenCount,
         static_cast<LONG>(tokenCount));
@@ -9516,11 +9563,12 @@ void HandleConsumeCost(const BYTE* payload, uint32_t payloadLength)
         static_cast<LONG>(heroId) != InterlockedCompareExchange(&g_pendingHeroId, 0, 0)) {
         return;
     }
-    if (cost == 0 && InterlockedCompareExchange(&g_tokenCount, 0, 0) >= static_cast<LONG>(kMinimumTokens)) {
+    if (cost == 0 && CanFinishReservedWash()) {
         InterlockedExchange(&g_pendingPhase, kPendingSendConfirm);
     } else {
         InterlockedExchange(&g_pendingPhase, kPendingIdle);
         InterlockedExchange(&g_scanResultReady, 0);
+        ReleaseReservedWashToken(1);
         InterlockedExchange(
             &g_cooldownUntil,
             static_cast<LONG>(GetTickCount() + kFailureCooldownMs));
@@ -9885,7 +9933,7 @@ void DrainPendingLog()
     const DWORD total = static_cast<DWORD>(
         InterlockedCompareExchange(&g_pendingTotal, 0, 0));
     const DWORD tokens = static_cast<DWORD>(
-        InterlockedCompareExchange(&g_tokenCount, 0, 0));
+        EffectiveTokenCount());
     if (bagId == 1) {
         GameLog::Write(
             L"\u81F3\u5C0A\u6D17\u934A\uFF1A\u4E3B\u80CC\u5305 %s  \u8A5E\u689D\u7E3D\u548C=%u  \u81F3\u5C0A\u6D17\u934A\u4EE4\u5269\u9918=%u",
@@ -9931,13 +9979,14 @@ void Tick()
         InterlockedExchange(&g_nextScanTick, static_cast<LONG>(now + kScanAfterActionMs));
     }
     if (InterlockedCompareExchange(&g_pendingPhase, 0, 0) == kPendingSendConfirm) {
-        if (InterlockedCompareExchange(&g_tokenCount, 0, 0) < static_cast<LONG>(kMinimumTokens)) {
+        if (!CanFinishReservedWash()) {
             InterlockedExchange(&g_pendingPhase, kPendingIdle);
             InterlockedExchange(&g_scanResultReady, 0);
             InterlockedExchange(&g_lastKnownStatusFlags, 0);
             InterlockedExchange(&g_cooldownUntil, static_cast<LONG>(now + kFailureCooldownMs));
             InterlockedExchange(&g_scanActive, 0);
             InterlockedExchange(&g_nextScanTick, static_cast<LONG>(now + kScanAfterActionMs));
+            ReleaseReservedWashToken(1);
             ReportStatus(0);
             return;
         }
@@ -9995,7 +10044,7 @@ void Tick()
 
     if (InterlockedCompareExchange(&g_pendingPhase, 0, 0) == kPendingIdle &&
         InterlockedCompareExchange(&g_enabled, 0, 0) != 0 &&
-        InterlockedCompareExchange(&g_tokenCount, 0, 0) >= static_cast<LONG>(kMinimumTokens) &&
+        EffectiveTokenCount() >= static_cast<LONG>(kMinimumTokens) &&
         static_cast<LONG>(now - static_cast<DWORD>(InterlockedCompareExchange(&g_cooldownUntil, 0, 0))) >= 0) {
         uint32_t bagId = 0;
         uint32_t index = 0;
@@ -10011,7 +10060,8 @@ void Tick()
                 name,
                 _countof(name),
                 heroName,
-                _countof(heroName))) {
+                _countof(heroName)) &&
+            TryReserveWashToken()) {
             AcquireSRWLockExclusive(&g_snapshotLock);
             std::wcsncpy(g_pendingName, name, _countof(g_pendingName) - 1);
             g_pendingName[_countof(g_pendingName) - 1] = 0;
@@ -13863,6 +13913,14 @@ __declspec(noinline) void __stdcall MainHook()
     }
 
     CalcLevelMax();
+    if (g_fastSent != 0) {
+        const LONG currentRoom = static_cast<LONG>(ReadGameU32(g_mainBase + 0x230970));
+        if (currentRoom >= g_fastRoom) {
+            InterlockedExchange(&g_fastSent, 0);
+            InterlockedExchange(&g_fastRoom, 0);
+            InterlockedExchange(&g_fastSlot, 0);
+        }
+    }
 
     const LONG current = static_cast<LONG>(ReadGameU32(g_mainBase + 0x230970));
     const LONG maxRoom = g_maxRoom;
@@ -13892,14 +13950,22 @@ __declspec(noinline) void __stdcall Slot396FHook(uint32_t slot, uintptr_t roomEn
 
     *reinterpret_cast<volatile uint32_t*>(roomEntry + 0x18) = slot;
     const uint32_t room = ReadGameU32(roomEntry + 0x04);
+    InterlockedExchange(&g_fastSlot, static_cast<LONG>(slot));
+    InterlockedExchange(&g_fastRoom, static_cast<LONG>(room));
 
     if (g_enabled == 0 || ReadGameU32(g_mainBase + 0x23033C) == 0) {
         return;
     }
 
-    CalcLevelMax();
-    if (static_cast<LONG>(room) <= g_maxRoom) {
-        Send3970(room, slot);
+    if (g_fastSent == 0) {
+        CalcLevelMax();
+        if (static_cast<LONG>(room) <= g_maxRoom) {
+            InterlockedExchange(&g_fastSent, 1);
+            Send3970(room, slot);
+        }
+    }
+
+    if (g_fastSent != 0) {
         *reinterpret_cast<volatile uint32_t*>(roomEntry + 0x18) = 0;
         *reinterpret_cast<volatile uint32_t*>(roomEntry) = 1;
     }
